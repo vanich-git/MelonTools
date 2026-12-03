@@ -588,6 +588,17 @@ const A = {
     return A.usageLoad(true);
   },
 
+  async keyHealthLoad(force) {
+    if (S.keyHealthLoaded && !force) return;
+    try {
+      S.keyHealth = await inv("key_health_get");
+      S.keyHealthLoaded = true;
+    } catch (error) {
+      // The report is diagnostic; a failure leaves the previous chips alone.
+    }
+    render();
+  },
+
   /// Reload the history files without touching the provider balances.
   usageReload() {
     S.usageLoaded = false;
@@ -1054,6 +1065,12 @@ const A = {
         baseUrl: existing.baseUrl || "",
         protocol: existing.protocol || "openai-chat",
         apiKey: existing.apiKey || "",
+        // Extras as editable text; the primary key is shown by the password
+        // field, so it is left out of the textarea.
+        apiKeysText: (existing.apiKeys || [])
+          .map((key) => String(key || "").trim())
+          .filter((key) => key && key !== String(existing.apiKey || "").trim())
+          .join("\n"),
         enabled: existing.enabled !== false,
         // Null reads as "no preference" in the form, which is what an
         // unset tier means; a stored one is shown as it is.
@@ -1076,6 +1093,7 @@ const A = {
         baseUrl: "",
         protocol: "openai-chat",
         apiKey: "",
+        apiKeysText: "",
         enabled: true,
         priority: "",
         headers: {},
@@ -1213,6 +1231,10 @@ const A = {
       baseUrl: customNormalizedBase(draft.baseUrl),
       protocol: draft.protocol,
       apiKey: String(draft.apiKey).trim(),
+      apiKeys: String(draft.apiKeysText || "")
+        .split("\n")
+        .map((line) => line.trim())
+        .filter(Boolean),
       enabled: draft.enabled !== false,
       // The tier the engine prefers: a number, or null for no preference.
       // Kept out of the file when empty, so the field stays optional.
@@ -1602,6 +1624,14 @@ const A = {
     const commandcodeEnabled = commandcodeEnabledNode
       ? commandcodeEnabledNode.checked
       : !!S.settings.commandcodeEnabled;
+    // Extra keys: one per line, order preserved. The backend merges them
+    // with the primary key into one pool; a missing textarea keeps whatever
+    // the saved state has.
+    const extraKeys = (id, field) => {
+      const node = document.getElementById(`${id}-extra-keys`);
+      if (!node) return S.settings[field] || [];
+      return node.value.split("\n").map((line) => line.trim()).filter(Boolean);
+    };
     const openrouterConfig = {
       ...S.settings.openrouterConfig,
       defaultStrategy: document.getElementById("or-sort")?.value ?? S.settings.openrouterConfig?.defaultStrategy ?? "price",
@@ -1663,6 +1693,13 @@ const A = {
           vercelKey,
           zaiKey,
           commandcodeKey,
+          openrouterKeys: extraKeys("or", "openrouterKeys"),
+          opencodeKeys: extraKeys("oc", "opencodeKeys"),
+          deepinfraKeys: extraKeys("di", "deepinfraKeys"),
+          nvidiaKeys: extraKeys("nvidia", "nvidiaKeys"),
+          vercelKeys: extraKeys("vc", "vercelKeys"),
+          zaiKeys: extraKeys("zai", "zaiKeys"),
+          commandcodeKeys: extraKeys("cc", "commandcodeKeys"),
           opencodeEnabled,
           deepinfraEnabled,
           nvidiaEnabled,
@@ -1866,8 +1903,12 @@ const A = {
     const keyNode = document.getElementById("claude-key");
     const claudeEnabled = enabledNode ? enabledNode.checked : !!S.settings.claudeEnabled;
     const claudeApiKey = keyNode ? keyNode.value.trim() : "";
+    const claudeExtrasNode = document.getElementById("claude-extra-keys");
+    const claudeKeys = claudeExtrasNode
+      ? claudeExtrasNode.value.split("\n").map((line) => line.trim()).filter(Boolean)
+      : (S.settings.claudeKeys || []);
     run("claudeKeys", async () => {
-      S.settings = await inv("settings_set", { settings: { ...S.settings, claudeEnabled, claudeApiKey } });
+      S.settings = await inv("settings_set", { settings: { ...S.settings, claudeEnabled, claudeApiKey, claudeKeys } });
       toast(t("done"));
       A.claudeUsageLoad().catch(() => {});
     });
@@ -2226,6 +2267,14 @@ const A = {
   setStrategy(value) {
     run("routing", async () => {
       S.routing = await inv("set_routing_strategy", { strategy: value });
+      if (S.routing.accounts) S.accounts = S.routing.accounts;
+      toast(t("done"));
+    });
+  },
+
+  setScoringMode(value) {
+    run("routing", async () => {
+      S.routing = await inv("set_scoring_mode", { mode: value });
       if (S.routing.accounts) S.accounts = S.routing.accounts;
       toast(t("done"));
     });
@@ -3213,7 +3262,7 @@ const A = {
   },
 
   notifyDetailToggle(key, enabled) {
-    if (["notifyLowQuota", "notifyScheduler", "notifyQuotaReset", "notifyPoolSwitch"].indexOf(key) < 0) return;
+    if (["notifyLowQuota", "notifyScheduler", "notifyQuotaReset", "notifyPoolSwitch", "notifyKeyHealth"].indexOf(key) < 0) return;
     run("notify-detail", async () => {
       S.settings = await inv("settings_set", {
         settings: { ...S.settings, [key]: enabled },

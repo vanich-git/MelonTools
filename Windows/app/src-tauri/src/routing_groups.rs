@@ -552,6 +552,7 @@ mod tests {
             base_url: "https://relay.example/v1".into(),
             protocol: "openai-chat".into(),
             api_key: "sk-test".into(),
+            api_keys: Vec::new(),
             enabled: true,
             models,
             priority: None,

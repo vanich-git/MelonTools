@@ -410,10 +410,23 @@ final class CodexStore: ObservableObject {
         }
     }
 
+    /// Weight set of the `scored` routing strategy (persisted). Changing it
+    /// re-applies the routing like a strategy change does.
+    @Published var scoringMode: CodexScoringMode = CodexScoringMode(
+        rawValue: UserDefaults.standard.string(forKey: CodexStore.scoringModeKey) ?? ""
+    ) ?? .shipFast {
+        didSet {
+            guard oldValue != scoringMode else { return }
+            UserDefaults.standard.set(scoringMode.rawValue, forKey: Self.scoringModeKey)
+            applyRoutingIfNeeded(reason: L("scoring mode changed"))
+        }
+    }
+
     /// Last routing change, shown in the API control card and the mini card.
     @Published private(set) var routingNote: String?
 
     static let routingStrategyKey = "codexRoutingStrategy"
+    static let scoringModeKey = "codexScoringMode"
     private var appliedRoutingSignature = ""
 
     private let fm = FileManager.default
@@ -597,9 +610,46 @@ final class CodexStore: ObservableObject {
     }
 
     /// Effective routing order for the current strategy plus per-account
-    /// limits, “always first” and “backup” roles.
+    /// limits, “always first” and “backup” roles. `survivalFirst` and
+    /// `scored` additionally consume the burn rates derived from the quota
+    /// history, so previews match the real routing order.
     func routingResolution() -> CodexRoutingPlanner.Resolution {
-        CodexRoutingPlanner.resolve(accounts: accounts, strategy: routingStrategy, manualOrder: priorityOrder)
+        CodexRoutingPlanner.resolve(
+            accounts: accounts,
+            strategy: routingStrategy,
+            manualOrder: priorityOrder,
+            scoringMode: scoringMode,
+            burnFactors: burnFactors()
+        )
+    }
+
+    /// Burn rates for every account, from the quota-history samples.
+    private func burnFactors() -> [String: BurnRate.Factors] {
+        var map: [String: BurnRate.Factors] = [:]
+        for account in accounts {
+            map[account.id] = BurnRate.factors(
+                account: account,
+                samples: QuotaHistoryStore.shared.samples(for: account.id)
+            )
+        }
+        return map
+    }
+
+    /// Engine weights under the active strategy. Classic strategies keep the
+    /// quota-proportional weights; scored/survival replace them with the
+    /// packed score so the weighted-round-robin follows the pack.
+    func effectiveWeights() -> [String: Int] {
+        let burn = burnFactors()
+        var map: [String: Int] = [:]
+        for account in accounts where account.poolEnabled != false {
+            map[account.id] = CodexRoutingPlanner.engineWeight(
+                account,
+                strategy: routingStrategy,
+                scoringMode: scoringMode,
+                burn: burn
+            )
+        }
+        return map
     }
 
     /// 1-based position of an account in the effective order (nil when unknown).
@@ -648,10 +698,11 @@ final class CodexStore: ObservableObject {
         save()
 
         let priorities = effectivePriorities()
+        let weights = effectiveWeights()
         let gateway = CodexGatewayService.shared
         if gateway.isRunning {
-            gateway.syncAccountsLive(accounts, priorities: priorities)
-            appliedRoutingSignature = routingSignature(priorities: priorities)
+            gateway.syncAccountsLive(accounts, priorities: priorities, weights: weights)
+            appliedRoutingSignature = routingSignature(priorities: priorities, weights: weights)
         } else {
             appliedRoutingSignature = ""
         }
@@ -686,14 +737,15 @@ final class CodexStore: ObservableObject {
             return
         }
         let priorities = effectivePriorities()
-        let signature = routingSignature(priorities: priorities)
+        let weights = effectiveWeights()
+        let signature = routingSignature(priorities: priorities, weights: weights)
         guard signature != appliedRoutingSignature else { return }
         appliedRoutingSignature = signature
-        gateway.syncAccountsLive(accounts, priorities: priorities)
+        gateway.syncAccountsLive(accounts, priorities: priorities, weights: weights)
         noteRoutingChange(reason: reason)
     }
 
-    private func routingSignature(priorities: [String: Int]) -> String {
+    private func routingSignature(priorities: [String: Int], weights: [String: Int]) -> String {
         let ids = accounts.map(\.id).joined(separator: ",")
         let values = priorities.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: ",")
         // Tokens are written into the auth files, so a token refresh must
@@ -709,10 +761,11 @@ final class CodexStore: ObservableObject {
             return "\(account.id):\(selection)"
         }.joined(separator: ",")
         let membership = accounts.map { "\($0.id):\($0.poolEnabled != false)" }.joined(separator: ",")
-        // The auth-file weight follows the quota left, so a fresh reading must
-        // reach the gateway even when nothing else changed.
-        let weights = accounts.map { "\($0.id)=\(CodexGatewayService.quotaWeight($0))" }.joined(separator: ",")
-        return ids + "|" + values + "|" + credentials + "|" + models + "|" + membership + "|" + weights
+        // The auth-file weight follows the quota left (or the packed score
+        // under scored/survival), so a fresh reading must reach the gateway
+        // even when nothing else changed.
+        let weightText = accounts.map { "\($0.id)=\(weights[$0.id] ?? CodexGatewayService.quotaWeight($0))" }.joined(separator: ",")
+        return ids + "|" + values + "|" + credentials + "|" + models + "|" + membership + "|" + weightText
     }
 
     private func routingNoteText() -> String? {
@@ -851,9 +904,10 @@ final class CodexStore: ObservableObject {
         save()
         let gateway = CodexGatewayService.shared
         let priorities = effectivePriorities()
-        gateway.syncAccountsLive(accounts, priorities: priorities, poolSlugs: CodexPoolModelsStore.shared.slugs)
+        let weights = effectiveWeights()
+        gateway.syncAccountsLive(accounts, priorities: priorities, weights: weights, poolSlugs: CodexPoolModelsStore.shared.slugs)
         if gateway.isRunning {
-            appliedRoutingSignature = routingSignature(priorities: priorities)
+            appliedRoutingSignature = routingSignature(priorities: priorities, weights: weights)
         }
         ModelSourcesStore.shared.syncCatalogIfNeeded()
     }
@@ -1213,6 +1267,9 @@ final class CodexStore: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 guard CodexGatewayService.shared.isRunning else { return }
+                // Key health rides the same 30-second heartbeat: prune the
+                // window, persist and fire the opt-in toast.
+                KeyHealthStore.shared.tick()
                 let elapsed = Date().timeIntervalSince(self.lastQuotaRefreshAt ?? .distantPast)
                 let due = elapsed >= Double(interval)
                 let urgent = CodexGatewayService.shared.requestsLastMinute > 0 && elapsed >= 30
@@ -1485,8 +1542,9 @@ final class CodexStore: ObservableObject {
             if !ok { fallback = true }
         }
         if fallback {
-            gateway.syncAccountsLive(accounts, priorities: effectivePriorities())
-            appliedRoutingSignature = routingSignature(priorities: effectivePriorities())
+            let weights = effectiveWeights()
+            gateway.syncAccountsLive(accounts, priorities: effectivePriorities(), weights: weights)
+            appliedRoutingSignature = routingSignature(priorities: effectivePriorities(), weights: weights)
         }
     }
 

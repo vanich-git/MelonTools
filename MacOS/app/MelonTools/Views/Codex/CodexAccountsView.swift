@@ -913,6 +913,18 @@ private struct MiniAPICard: View {
                     }, width: 200)
                 }
 
+                if store.routingStrategy == .scored {
+                    HStack(spacing: MTTheme.s2) {
+                        Text(L("Weight set"))
+                            .font(MTTheme.mono(10))
+                            .foregroundStyle(MTTheme.textSecondary)
+                        Spacer()
+                        MTSelect(selection: $store.scoringMode, options: CodexScoringMode.allCases.map {
+                            ($0, $0.title)
+                        }, width: 200)
+                    }
+                }
+
                 orderPreview
 
                 Spacer(minLength: 0)

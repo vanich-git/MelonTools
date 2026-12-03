@@ -2039,6 +2039,38 @@ final class L10n: ObservableObject {
             "Файл аккаунта не является корректным UTF-8, поэтому он не сохранён для восстановления.",
         "Codex pool switched": "Пул Codex переключился",
         "Notify when the pool switches accounts": "Уведомлять о переключении пула",
+        "Extra keys": "Дополнительные ключи",
+        "Longest survival first": "Сначала самый живучий",
+        "Scored (weight packs)": "Скоринг (пакеты весов)",
+        "Burn rate from quota history: the account that will last longest at its current spend goes first.":
+            "Burn-rate из истории квот: первым — аккаунт, который при текущем расходе продержится дольше всех.",
+        "A weighted sum of factors: headroom, reset proximity, burn rate, plan tiers. Pick the weight set below.":
+            "Взвешенная сумма факторов: остатки, близость сброса, burn-rate, тарифы. Набор весов выбирается ниже.",
+        "Weight set": "Набор весов",
+        "Ship fast": "Ship fast",
+        "Cost saver": "Экономия",
+        "Quality first": "Качество",
+        "Reliability first": "Надёжность",
+        "Chaos": "Хаос",
+        "Keeps the current leader and only steps aside when it is actually running out.":
+            "Держит текущего лидера и поддаётся, только когда он реально заканчивается.",
+        "Burns the windows closest to reset and the cheapest plans first, avoids hot burners.":
+            "Сжигает окна ближе к сбросу и дешёвые тарифы первыми, обходит аккаунты с горячим расходом.",
+        "Higher plans go first — the pack for users who route the premium accounts up front.":
+            "Старшие тарифы вперёд — пак для тех, кто платит за лучшее качество.",
+        "Maximum headroom and slow burn: the order rarely changes.":
+            "Максимум запаса и медленный расход: порядок меняется редко.",
+        "A deterministic random order by id — spread the load without micro-managing.":
+            "Стабильный случайный порядок по id — растянуть нагрузку без ручной настройки.",
+        "scoring mode changed": "изменён набор весов",
+        "One key per line. The pool is the primary key plus these, in line order; the engine rotates it.":
+            "По одному ключу в строке. Пул = основной ключ + эти, в порядке строк; ротацию делает движок.",
+        "Provider key cooling down": "Ключ провайдера остывает",
+        "%@ · key %@… rests %d min after %d failures":
+            "%1$@ · ключ %2$@… отдыхает %3$d мин после %4$d ошибок",
+        "Notify when a provider key cools down": "Уведомлять об отдыхе ключа провайдера",
+        "Key %d": "Ключ %d",
+        "min": "мин",
 
 
 

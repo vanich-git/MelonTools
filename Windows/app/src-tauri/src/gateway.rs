@@ -661,22 +661,22 @@ pub(crate) fn api_keys_yaml_with_groups(
     local_token: &str,
     groups: &[crate::routing_groups::Group],
 ) -> String {
-    let opencode = settings.opencode_enabled && !settings.opencode_key.trim().is_empty();
-    let openrouter = settings.openrouter_enabled && !settings.openrouter_key.trim().is_empty();
+    let opencode = settings.opencode_enabled && !settings.opencode_key_pool().is_empty();
+    let openrouter = settings.openrouter_enabled && !settings.openrouter_key_pool().is_empty();
     let deepinfra = settings.deepinfra_enabled
-        && !settings.deepinfra_key.trim().is_empty()
+        && !settings.deepinfra_key_pool().is_empty()
         && !settings.deepinfra_models.is_empty();
     let nvidia = settings.nvidia_enabled
-        && !settings.nvidia_key.trim().is_empty()
+        && !settings.nvidia_key_pool().is_empty()
         && !settings.nvidia_models.is_empty();
     let vercel = settings.vercel_enabled
-        && !settings.vercel_key.trim().is_empty()
+        && !settings.vercel_key_pool().is_empty()
         && !settings.vercel_models.is_empty();
     let zai = settings.zai_enabled
-        && !settings.zai_key.trim().is_empty()
+        && !settings.zai_key_pool().is_empty()
         && !settings.zai_models.is_empty();
     let commandcode = settings.commandcode_enabled
-        && !settings.commandcode_key.trim().is_empty()
+        && !settings.commandcode_key_pool().is_empty()
         && !settings.commandcode_models.is_empty();
     let commandcode_openai: Vec<&crate::settings::ProviderModel> = settings
         .commandcode_models
@@ -690,7 +690,7 @@ pub(crate) fn api_keys_yaml_with_groups(
         .collect();
     let commandcode_openai = commandcode && !commandcode_openai.is_empty();
     let commandcode_anthropic = commandcode && !commandcode_anthropic.is_empty();
-    let claude = settings.claude_enabled && !settings.claude_api_key.trim().is_empty();
+    let claude = settings.claude_enabled && !settings.claude_key_pool().is_empty();
     let local_ai = !local_models.is_empty();
 
     // Custom providers are grouped by the protocol that decides which gateway
@@ -701,7 +701,7 @@ pub(crate) fn api_keys_yaml_with_groups(
     let mut custom_anthropic: Vec<(&crate::settings::CustomProvider, String)> = Vec::new();
     let mut custom_gemini: Vec<(&crate::settings::CustomProvider, String)> = Vec::new();
     for provider in &settings.custom_providers {
-        if !provider.enabled || provider.api_key.trim().is_empty() {
+        if !provider.enabled || provider.api_key_pool().is_empty() {
             continue;
         }
         if crate::custom::valid_identifier(&provider.id).is_err() {
@@ -796,10 +796,7 @@ pub(crate) fn api_keys_yaml_with_groups(
             yaml.push_str("      headers:\n");
             yaml.push_str(&format!("        user-agent: \"{}\"\n", USER_AGENT));
             yaml.push_str("        x-opencode-session: \"melon-tools\"\n");
-            yaml.push_str(&format!(
-                "      keys:\n        - api-key: \"{}\"\n",
-                yaml_escape(&settings.opencode_key)
-            ));
+            push_keys(&mut yaml, &settings.opencode_key_pool());
             if settings.opencode_models.is_empty() {
                 yaml.push_str("      models:\n");
                 for (name, display) in OPENCODE_MODELS {
@@ -815,37 +812,25 @@ pub(crate) fn api_keys_yaml_with_groups(
         if openrouter {
             yaml.push_str("    - name: \"openrouter\"\n");
             yaml.push_str("      base-url: \"https://openrouter.ai/api/v1\"\n");
-            yaml.push_str(&format!(
-                "      keys:\n        - api-key: \"{}\"\n",
-                yaml_escape(&settings.openrouter_key)
-            ));
+            push_keys(&mut yaml, &settings.openrouter_key_pool());
             push_openrouter_models(&mut yaml, settings, groups);
         }
         if deepinfra {
             yaml.push_str("    - name: \"deepinfra\"\n");
             yaml.push_str("      base-url: \"https://api.deepinfra.com/v1/openai\"\n");
-            yaml.push_str(&format!(
-                "      keys:\n        - api-key: \"{}\"\n",
-                yaml_escape(&settings.deepinfra_key)
-            ));
+            push_keys(&mut yaml, &settings.deepinfra_key_pool());
             push_cached_models(&mut yaml, "deepinfra", &settings.deepinfra_models, groups);
         }
         if nvidia {
             yaml.push_str("    - name: \"nvidia\"\n");
             yaml.push_str("      base-url: \"https://integrate.api.nvidia.com/v1\"\n");
-            yaml.push_str(&format!(
-                "      keys:\n        - api-key: \"{}\"\n",
-                yaml_escape(&settings.nvidia_key)
-            ));
+            push_keys(&mut yaml, &settings.nvidia_key_pool());
             push_cached_models(&mut yaml, "nvidia", &settings.nvidia_models, groups);
         }
         if vercel {
             yaml.push_str("    - name: \"vercel\"\n");
             yaml.push_str("      base-url: \"https://ai-gateway.vercel.sh/v1\"\n");
-            yaml.push_str(&format!(
-                "      keys:\n        - api-key: \"{}\"\n",
-                yaml_escape(&settings.vercel_key)
-            ));
+            push_keys(&mut yaml, &settings.vercel_key_pool());
             push_cached_models(&mut yaml, "vercel", &settings.vercel_models, groups);
         }
         if zai {
@@ -854,10 +839,7 @@ pub(crate) fn api_keys_yaml_with_groups(
                 "      base-url: \"{}\"\n",
                 crate::providers::ZAI_BASE_URL
             ));
-            yaml.push_str(&format!(
-                "      keys:\n        - api-key: \"{}\"\n",
-                yaml_escape(&settings.zai_key)
-            ));
+            push_keys(&mut yaml, &settings.zai_key_pool());
             push_cached_models(&mut yaml, "zai", &settings.zai_models, groups);
         }
         if commandcode_openai {
@@ -866,10 +848,7 @@ pub(crate) fn api_keys_yaml_with_groups(
                 "      base-url: \"{}\"\n",
                 crate::providers::COMMANDCODE_BASE_URL
             ));
-            yaml.push_str(&format!(
-                "      keys:\n        - api-key: \"{}\"\n",
-                yaml_escape(&settings.commandcode_key)
-            ));
+            push_keys(&mut yaml, &settings.commandcode_key_pool());
             let models: Vec<crate::settings::ProviderModel> = settings
                 .commandcode_models
                 .iter()
@@ -895,10 +874,7 @@ pub(crate) fn api_keys_yaml_with_groups(
         if claude {
             yaml.push_str("    - name: \"claude\"\n");
             yaml.push_str("      base-url: \"https://api.anthropic.com\"\n");
-            yaml.push_str(&format!(
-                "      keys:\n        - api-key: \"{}\"\n",
-                yaml_escape(&settings.claude_api_key)
-            ));
+            push_keys(&mut yaml, &settings.claude_key_pool());
             yaml.push_str("      models:\n");
             for (name, display) in CLAUDE_MODELS {
                 let aliases = crate::routing_groups::aliases_for(groups, "claude", name, name);
@@ -911,10 +887,7 @@ pub(crate) fn api_keys_yaml_with_groups(
                 "      base-url: \"{}\"\n",
                 crate::providers::COMMANDCODE_BASE_URL
             ));
-            yaml.push_str(&format!(
-                "      keys:\n        - api-key: \"{}\"\n",
-                yaml_escape(&settings.commandcode_key)
-            ));
+            push_keys(&mut yaml, &settings.commandcode_key_pool());
             let models: Vec<crate::settings::ProviderModel> = settings
                 .commandcode_models
                 .iter()
@@ -1049,6 +1022,20 @@ fn push_model_aliases(
     }
 }
 
+/// Render a provider's key pool: one `- api-key:` entry per key, order
+/// preserved. The engine treats every entry as a separate credential and
+/// rotates the pool with the configured routing strategy; under fill-first
+/// the head key is drained before the next one starts.
+fn push_keys(yaml: &mut String, keys: &[String]) {
+    yaml.push_str("      keys:\n");
+    for key in keys {
+        yaml.push_str(&format!(
+            "        - api-key: \"{}\"\n",
+            yaml_escape(key.trim())
+        ));
+    }
+}
+
 fn push_openrouter_models(
     yaml: &mut String,
     settings: &Settings,
@@ -1121,10 +1108,7 @@ fn push_custom_provider(
             ));
         }
     }
-    yaml.push_str(&format!(
-        "      keys:\n        - api-key: \"{}\"\n",
-        yaml_escape(provider.api_key.trim()),
-    ));
+    push_keys(yaml, &provider.api_key_pool());
     yaml.push_str("      models:\n");
     for model in &provider.models {
         let id = model.id.trim();
@@ -1377,10 +1361,13 @@ pub fn sync_accounts(settings: &Settings) -> Result<usize, String> {
             )
         }
     };
-    let (ordered_ids, _) = crate::routing::resolve(
+    let burn = crate::routing::burn_factors(&accounts);
+    let (ordered_ids, _) = crate::routing::resolve_scored(
         &accounts,
         &settings.routing_strategy,
         &settings.priority_order,
+        &settings.scoring_mode,
+        &burn,
     );
     let mut ordered: Vec<Account> = Vec::new();
     for id in &ordered_ids {
@@ -3475,6 +3462,73 @@ mod tests {
     }
 
     #[test]
+    fn api_keys_yaml_renders_the_whole_key_pool() {
+        let mut s = settings();
+        s.zai_key = "zai-one".to_string();
+        s.zai_keys = vec![
+            "zai-one".to_string(),
+            "zai-two".to_string(),
+            " zai-three ".to_string(),
+            String::new(),
+            "zai-one".to_string(),
+        ];
+        s.zai_models = vec![crate::settings::ProviderModel {
+            id: "glm-5.3".to_string(),
+            ..Default::default()
+        }];
+        let yaml = api_keys_yaml_test(&s);
+        assert_eq!(yaml.matches("      keys:\n").count(), 1, "{yaml}");
+        assert!(yaml.contains("        - api-key: \"zai-one\"\n"));
+        assert!(yaml.contains("        - api-key: \"zai-two\"\n"));
+        assert!(yaml.contains("        - api-key: \"zai-three\"\n"));
+        assert_eq!(
+            yaml.matches("        - api-key: \"zai").count(),
+            3,
+            "{yaml}"
+        );
+        let one = yaml.find("- api-key: \"zai-one\"").unwrap();
+        let two = yaml.find("- api-key: \"zai-two\"").unwrap();
+        let three = yaml.find("- api-key: \"zai-three\"").unwrap();
+        assert!(one < two && two < three, "pool order must be preserved");
+
+        // Extras alone enable the provider even before a sync fills the
+        // legacy primary field.
+        let mut extras_only = settings();
+        extras_only.zai_keys = vec!["zai-extra".to_string()];
+        extras_only.zai_models = s.zai_models.clone();
+        assert!(api_keys_yaml_test(&extras_only).contains("name: \"zai\""));
+    }
+
+    #[test]
+    fn api_keys_yaml_renders_custom_provider_key_pools() {
+        let mut s = settings();
+        s.custom_providers = vec![crate::settings::CustomProvider {
+            id: "acme".to_string(),
+            name: "Acme".to_string(),
+            base_url: "https://relay.example/v1".to_string(),
+            protocol: "openai-chat".to_string(),
+            api_key: "acme-one".to_string(),
+            api_keys: vec!["acme-one".to_string(), "acme-two".to_string()],
+            enabled: true,
+            models: vec![crate::settings::CustomProviderModel {
+                id: "gpt-5".to_string(),
+                enabled: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }];
+        let yaml = api_keys_yaml_test(&s);
+        assert!(yaml.contains("        - api-key: \"acme-one\"\n"));
+        assert!(yaml.contains("        - api-key: \"acme-two\"\n"));
+        assert!(yaml.contains("          alias: \"acme/gpt-5\"\n"));
+
+        // A pool whose entries are all blank keeps the provider out.
+        s.custom_providers[0].api_key = "   ".to_string();
+        s.custom_providers[0].api_keys = vec![String::new()];
+        assert!(!api_keys_yaml_test(&s).contains("name: \"acme\""));
+    }
+
+    #[test]
     fn api_keys_yaml_splits_commandcode_by_endpoint() {
         let mut s = settings();
         s.commandcode_key = "cmd-key".to_string();
@@ -3606,6 +3660,7 @@ mod tests {
             base_url: base_url.to_string(),
             protocol: protocol.to_string(),
             api_key: format!("sk-{id}"),
+            api_keys: Vec::new(),
             enabled: true,
             models,
             priority: None,

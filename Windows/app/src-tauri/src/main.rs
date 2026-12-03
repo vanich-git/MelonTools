@@ -11,6 +11,7 @@ mod antigravity_identity;
 mod backup;
 mod bridge;
 mod browser_login;
+mod burn_rate;
 mod catalog;
 mod claude;
 mod codex_models;
@@ -24,6 +25,7 @@ mod engine_job;
 mod gateway;
 mod history;
 mod instances;
+mod key_health;
 mod live_quota;
 pub mod local_ai;
 mod paths;
@@ -307,7 +309,10 @@ async fn settings_set(
             .settings
             .lock()
             .map_err(|_| "settings lock".to_string())?;
-        let merged = settings::merge_user_payload(payload, &before, &guard);
+        let mut merged = settings::merge_user_payload(payload, &before, &guard);
+        // The in-memory state must carry canonical pools too: the gateway
+        // renders key pools on the fly from both storage forms.
+        settings::sync_key_pools(&mut merged);
         settings::save(&merged)?;
         *guard = merged.clone();
         merged
@@ -642,6 +647,14 @@ async fn usage_load(limit: Option<usize>) -> Result<Value, String> {
     serde_json::to_value(usage::load(limit)).map_err(|error| error.to_string())
 }
 
+/// Key health report for the provider cards: reads the telemetry tail,
+/// advances the breaker state and returns per-credential status.
+#[tauri::command]
+async fn key_health_get() -> Result<Value, String> {
+    let refresh = key_health::refresh();
+    Ok(key_health::report(&refresh.store))
+}
+
 /// Explicit "Clear history" action of the Usage screen: removes the day files
 /// and reports how many went away, so the UI can refresh in one round trip.
 #[tauri::command]
@@ -806,6 +819,56 @@ fn notify_after_refresh(app: &tauri::AppHandle, state: &AppState, previous: &Pre
     check_low_quota(app, state, previous);
     check_quota_reset(app, state, previous);
     check_pool_switch(app, state);
+}
+
+/// Toast when a provider credential trips the health breaker. Like the pool
+/// switch notice, this narrates what the engine handles on its own, so it is
+/// opt-in; key_health::take_toasts keeps the per-credential debounce.
+/// Last `n` characters of a string, byte-slice safe.
+fn tail(s: &str, n: usize) -> String {
+    let count = s.chars().count();
+    s.chars().skip(count.saturating_sub(n)).collect()
+}
+
+fn check_key_health(app: &tauri::AppHandle, state: &AppState, refresh: &key_health::Refresh) {
+    if refresh.trips.is_empty() {
+        return;
+    }
+    let settings = state.settings();
+    if !settings.notifications || !settings.notify_key_health {
+        return;
+    }
+    let now = chrono::Utc::now().timestamp();
+    let mut store = refresh.store.clone();
+    let toasts = key_health::take_toasts(&mut store, refresh.trips.clone(), now);
+    let _ = key_health::persist(&store);
+    let Some(trip) = toasts.into_iter().next() else {
+        return;
+    };
+    let english = settings.lang == "en";
+    let minutes = (trip.rest_secs / 60).max(1);
+    let key_tail = tail(&trip.auth, 6);
+    let body = if english {
+        format!(
+            "{} · key {}… rests {} min after {} failures",
+            trip.provider, key_tail, minutes, trip.failures
+        )
+    } else {
+        format!(
+            "{} · ключ {}… отдыхает {} мин после {} ошибок",
+            trip.provider, key_tail, minutes, trip.failures
+        )
+    };
+    let _ = app
+        .notification()
+        .builder()
+        .title(if english {
+            "Melon Tools · key cooling down"
+        } else {
+            "Melon Tools · ключ остывает"
+        })
+        .body(body)
+        .show();
 }
 
 /// Toast when the routing leader changes because the previous leader got
@@ -1383,14 +1446,19 @@ async fn browser_login_cancel() -> Result<Value, String> {
 async fn routing_state(state: State<'_, AppState>) -> Result<Value, String> {
     let settings = state.settings();
     let accounts = vault::accounts();
-    let (ordered, blocked) = routing::resolve(
+    let burn = routing::burn_factors(&accounts);
+    let (ordered, blocked) = routing::resolve_scored(
         &accounts,
         &settings.routing_strategy,
         &settings.priority_order,
+        &settings.scoring_mode,
+        &burn,
     );
     Ok(json!({
         "strategy": settings.routing_strategy,
         "strategies": routing::STRATEGIES,
+        "scoringMode": settings.scoring_mode,
+        "scoringModes": routing::SCORING_MODES,
         "priorityOrder": settings.priority_order,
         "orderedIds": ordered,
         "blockedIds": blocked,
@@ -1423,6 +1491,17 @@ async fn set_routing_strategy(
         return Err(format!("неизвестная стратегия: {}", strategy));
     }
     mutate_settings(&state, |s| s.routing_strategy = strategy)?;
+    resync(&state).await
+}
+
+/// Weight set of the `scored` strategy. Re-syncs like a strategy change: the
+/// auth file order must follow the new pack immediately.
+#[tauri::command]
+async fn set_scoring_mode(state: State<'_, AppState>, mode: String) -> Result<Value, String> {
+    if !routing::SCORING_MODES.contains(&mode.as_str()) {
+        return Err(format!("неизвестный набор весов: {}", mode));
+    }
+    mutate_settings(&state, |s| s.scoring_mode = mode)?;
     resync(&state).await
 }
 
@@ -1537,13 +1616,17 @@ async fn resync(state: &State<'_, AppState>) -> Result<Value, String> {
         gateway::sync_accounts(&settings)?;
     }
     let accounts = vault::accounts();
-    let (ordered, blocked) = routing::resolve(
+    let burn = routing::burn_factors(&accounts);
+    let (ordered, blocked) = routing::resolve_scored(
         &accounts,
         &settings.routing_strategy,
         &settings.priority_order,
+        &settings.scoring_mode,
+        &burn,
     );
     Ok(json!({
         "strategy": settings.routing_strategy,
+        "scoringMode": settings.scoring_mode,
         "priorityOrder": settings.priority_order,
         "orderedIds": ordered,
         "blockedIds": blocked,
@@ -3324,6 +3407,11 @@ fn main() {
                         eprintln!("[gateway] auth sync failed: {error}");
                     }
                     notify_after_refresh(&quota_handle, &state, &previous);
+                    // Key health rides the same cadence: the telemetry tail is
+                    // re-read, the breaker advances and the toast (if the
+                    // switch is on) fires even with the window in the tray.
+                    let health = key_health::refresh();
+                    check_key_health(&quota_handle, &state, &health);
                 }
             });
 
@@ -3405,6 +3493,7 @@ fn main() {
             routing_group_toggle,
             usage_load,
             usage_clear,
+            key_health_get,
             gateway_models,
             vault_list,
             quota_refresh,
@@ -3431,6 +3520,7 @@ fn main() {
             device_login_poll,
             routing_state,
             set_routing_strategy,
+            set_scoring_mode,
             set_gateway_strategy,
             set_routing_tuning,
             deep_link_target,

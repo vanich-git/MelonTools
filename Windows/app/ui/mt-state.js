@@ -41,6 +41,9 @@ const S = {
   usageTotal: 0,
   usageLoaded: false,
   usagePeriod: "week",
+  // Key health: per-credential breaker state from key_health_get.
+  keyHealth: null,
+  keyHealthLoaded: false,
   // Merged Routing page: "routing" or "api".
   // Agents screen: catalog snapshot, search and the selected entry.
   agents: null,

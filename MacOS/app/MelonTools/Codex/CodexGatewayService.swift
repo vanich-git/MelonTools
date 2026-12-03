@@ -736,6 +736,7 @@ final class CodexGatewayService: ObservableObject {
     func syncAccounts(
         accounts: [CodexAccount],
         priorities: [String: Int] = [:],
+        weights: [String: Int]? = nil,
         poolSlugs: Set<String>? = nil,
         pruneOrphans: Bool = true
     ) throws {
@@ -743,17 +744,21 @@ final class CodexGatewayService: ObservableObject {
             accounts,
             priorities: priorities,
             authDir: Self.authDir,
+            weights: weights,
             poolSlugs: poolSlugs,
             pruneOrphans: pruneOrphans
         )
     }
 
     /// Static core of the sync — the instance wrapper passes the live auth
-    /// dir; tests pass a temporary directory.
+    /// dir; tests pass a temporary directory. `weights` carries the strategy
+    /// weights (scored/survival); `nil` falls back to the quota-proportional
+    /// values.
     nonisolated static func syncAccounts(
         _ accounts: [CodexAccount],
         priorities: [String: Int],
         authDir directory: URL,
+        weights: [String: Int]? = nil,
         poolSlugs: Set<String>? = nil,
         pruneOrphans: Bool = true
     ) throws {
@@ -782,8 +787,9 @@ final class CodexGatewayService: ObservableObject {
                 // instead of a schema change. The share follows the quota left
                 // so an account with 90% left drains ten times faster than one
                 // with 9% left, instead of both taking equal traffic until the
-                // weaker one hits its window.
-                payload["weight"] = quotaWeight(account)
+                // weaker one hits its window. Under scored/survival the
+                // packed score replaces the raw quota share.
+                payload["weight"] = weights?[account.id] ?? quotaWeight(account)
             }
             // The engine routes a pool model only to accounts that allow it.
             // An empty exclusion list is omitted, not written as `[]`.
@@ -1089,12 +1095,14 @@ final class CodexGatewayService: ObservableObject {
     func syncAccountsLive(
         _ accounts: [CodexAccount],
         priorities: [String: Int] = [:],
+        weights: [String: Int]? = nil,
         poolSlugs: Set<String>? = nil
     ) {
         do {
             try syncAccounts(
                 accounts: accounts,
                 priorities: priorities,
+                weights: weights,
                 poolSlugs: poolSlugs,
                 pruneOrphans: mayPruneGatewayAuthFiles
             )
@@ -1110,17 +1118,18 @@ final class CodexGatewayService: ObservableObject {
     /// fixed to “weighted-round-robin”; the tiers live in the auth-file
     /// priorities and weights) and hot-syncs the auth files. A running gateway
     /// picks the change up without a restart.
-    func applyRouting(accounts: [CodexAccount], priorities: [String: Int]) async {
+    func applyRouting(accounts: [CodexAccount], priorities: [String: Int], weights: [String: Int]? = nil) async {
         // Pool edits arrive in bursts (drag, toggle, quota re-plan); coalesce
         // the config writes and let the auth files below carry the order.
         scheduleConfigWrite(reason: "routing order")
         if isRunning {
-            syncAccountsLive(accounts, priorities: priorities)
+            syncAccountsLive(accounts, priorities: priorities, weights: weights)
         } else {
             do {
                 try syncAccounts(
                     accounts: accounts,
                     priorities: priorities,
+                    weights: weights,
                     pruneOrphans: mayPruneGatewayAuthFiles
                 )
             } catch {
@@ -1619,6 +1628,9 @@ final class CodexGatewayService: ObservableObject {
                 // Durable history for the Usage screen. The store de-duplicates
                 // by request signature, so a replayed log tail is harmless.
                 UsageStore.shared.record(usage)
+                // The breaker layer consumes the same line: failures per
+                // (provider, auth) feed the persisted key-health rests.
+                KeyHealthStore.shared.record(usage)
             }
             if let metric = Self.parseQoSLine(line) {
                 qosHistory.insert(metric, at: 0)

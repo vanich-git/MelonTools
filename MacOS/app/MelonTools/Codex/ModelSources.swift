@@ -88,8 +88,27 @@ struct ModelSource: Identifiable, Codable, Equatable {
     /// refuse the engine's default Go user agent with `error code: 1010`, and
     /// others need a protocol version pinned. Empty means "send nothing extra".
     var headers: [String: String]? = nil
+    /// Extra API keys beyond `apiKey`. The canonical pool is the merge of
+    /// both forms (primary first, deduplicated), see `keyPool`; the engine
+    /// receives the whole pool in the provider's `keys:` list and rotates it
+    /// with the configured routing strategy.
+    var extraKeys: [String]? = nil
 
     var selectedModels: [SourceModel] { models.filter(\.enabled) }
+
+    /// The canonical API-key pool: the primary key first, then the extras,
+    /// trimmed, deduplicated, order preserved. Empty and duplicate entries
+    /// never reach the gateway config.
+    var keyPool: [String] {
+        var keys: [String] = []
+        let primary = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !primary.isEmpty { keys.append(primary) }
+        for key in extraKeys ?? [] {
+            let value = key.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !value.isEmpty, !keys.contains(value) { keys.append(value) }
+        }
+        return keys
+    }
 
     var effectiveProtocol: APIProtocol { apiProtocol ?? .openAIChat }
 }
@@ -225,6 +244,20 @@ final class ModelSourcesStore: ObservableObject {
     @Published var zaiKey: String = ""
     /// Optional Anthropic API key (fallback when no OAuth account is used).
     @Published var claudeKey: String = ""
+    /// Extra API keys per provider (`openRouterKeys`, `zaiKeys`, ...). The
+    /// single-key fields above stay the primary key; the canonical pool is
+    /// the merge of both forms, and `save()` mirrors the pool into the
+    /// matching source — the same bookkeeping `nvidiaKey` and `claudeKey`
+    /// already have.
+    @Published var openRouterKeys: [String] = []
+    @Published var openCodeKeys: [String] = []
+    @Published var commandCodeKeys: [String] = []
+    @Published var deepInfraKeys: [String] = []
+    @Published var nvidiaKeys: [String] = []
+    @Published var vercelKeys: [String] = []
+    @Published var zaiKeys: [String] = []
+    /// Anthropic console API keys beyond `claudeKey`.
+    @Published var claudeKeys: [String] = []
     @Published private(set) var note: String?
     @Published private(set) var isBusy = false
     @Published private(set) var lastApply: String?
@@ -256,6 +289,14 @@ final class ModelSourcesStore: ObservableObject {
         var vercelKey: String?
         var zaiKey: String?
         var claudeKey: String?
+        var openRouterKeys: [String]?
+        var openCodeKeys: [String]?
+        var commandCodeKeys: [String]?
+        var deepInfraKeys: [String]?
+        var nvidiaKeys: [String]?
+        var vercelKeys: [String]?
+        var zaiKeys: [String]?
+        var claudeKeys: [String]?
         var sources: [ModelSource]?
     }
 
@@ -305,6 +346,14 @@ final class ModelSourcesStore: ObservableObject {
             vercelKey = persisted.vercelKey ?? ""
             zaiKey = persisted.zaiKey ?? persisted.sources?.first { $0.kind == .zai }?.apiKey ?? ""
             claudeKey = persisted.claudeKey ?? persisted.sources?.first { $0.kind == .claude }?.apiKey ?? ""
+            openRouterKeys = persisted.openRouterKeys ?? []
+            openCodeKeys = persisted.openCodeKeys ?? []
+            commandCodeKeys = persisted.commandCodeKeys ?? []
+            deepInfraKeys = persisted.deepInfraKeys ?? []
+            nvidiaKeys = persisted.nvidiaKeys ?? []
+            vercelKeys = persisted.vercelKeys ?? []
+            zaiKeys = persisted.zaiKeys ?? []
+            claudeKeys = persisted.claudeKeys ?? []
             sources = persisted.sources ?? []
             isLoaded = true
             let backfilled = backfillImageCapabilities()
@@ -391,6 +440,7 @@ final class ModelSourcesStore: ObservableObject {
         } else if !claudeKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             // A pasted fallback key must survive even before the model list
             // is loaded — create the source so the gateway config can use it.
+            let claudeExtras = extraKeys(for: .claude)
             sources.append(ModelSource(
                 id: "claude",
                 kind: .claude,
@@ -398,9 +448,11 @@ final class ModelSourcesStore: ObservableObject {
                 baseURL: Self.claudeBaseURL,
                 apiKey: claudeKey.trimmingCharacters(in: .whitespacesAndNewlines),
                 enabled: true,
-                models: []
+                models: [],
+                extraKeys: claudeExtras.isEmpty ? nil : claudeExtras
             ))
         }
+        syncKeyPoolsIntoSources()
 
         var persistedOpenRouterConfig = openRouterConfig
         persistedOpenRouterConfig.key = openRouterKey
@@ -414,6 +466,14 @@ final class ModelSourcesStore: ObservableObject {
             vercelKey: vercelKey,
             zaiKey: zaiKey,
             claudeKey: claudeKey,
+            openRouterKeys: openRouterKeys,
+            openCodeKeys: openCodeKeys,
+            commandCodeKeys: commandCodeKeys,
+            deepInfraKeys: deepInfraKeys,
+            nvidiaKeys: nvidiaKeys,
+            vercelKeys: vercelKeys,
+            zaiKeys: zaiKeys,
+            claudeKeys: claudeKeys,
             sources: sources
         )
         let encoder = JSONEncoder()
@@ -564,6 +624,78 @@ final class ModelSourcesStore: ObservableObject {
 
     func source(id: String) -> ModelSource? { sources.first { $0.id == id } }
 
+    // MARK: - Key pools
+
+    /// The store-level extras of a built-in provider, trimmed and deduplicated.
+    func extraKeys(for kind: ModelSource.Kind) -> [String] {
+        let raw: [String]
+        switch kind {
+        case .openRouter: raw = openRouterKeys
+        case .openCode: raw = openCodeKeys
+        case .commandCode: raw = commandCodeKeys
+        case .deepInfra: raw = deepInfraKeys
+        case .nvidia: raw = nvidiaKeys
+        case .vercel: raw = vercelKeys
+        case .zai: raw = zaiKeys
+        case .claude: raw = claudeKeys
+        default: raw = []
+        }
+        var seen = Set<String>()
+        var keys: [String] = []
+        for key in raw {
+            let value = key.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !value.isEmpty, seen.insert(value).inserted { keys.append(value) }
+        }
+        return keys
+    }
+
+    /// Persists edited extras and mirrors them into the matching source, so
+    /// the gateway config picks them up without re-running "Load models".
+    func setExtraKeys(_ keys: [String], for kind: ModelSource.Kind) {
+        let cleaned: [String] = {
+            var seen = Set<String>()
+            var values: [String] = []
+            for key in keys {
+                let value = key.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !value.isEmpty, seen.insert(value).inserted { values.append(value) }
+            }
+            return values
+        }()
+        switch kind {
+        case .openRouter: openRouterKeys = cleaned
+        case .openCode: openCodeKeys = cleaned
+        case .commandCode: commandCodeKeys = cleaned
+        case .deepInfra: deepInfraKeys = cleaned
+        case .nvidia: nvidiaKeys = cleaned
+        case .vercel: vercelKeys = cleaned
+        case .zai: zaiKeys = cleaned
+        case .claude: claudeKeys = cleaned
+        default: return
+        }
+        save()
+    }
+
+    /// Mirrors the store-level key pools into their sources: the source
+    /// carries `extraKeys` into the gateway config render, exactly like the
+    /// primary `nvidiaKey`/`claudeKey` sync above.
+    private func syncKeyPoolsIntoSources() {
+        let pools: [(kind: ModelSource.Kind, keys: [String])] = [
+            (.openRouter, extraKeys(for: .openRouter)),
+            (.openCode, extraKeys(for: .openCode)),
+            (.commandCode, extraKeys(for: .commandCode)),
+            (.deepInfra, extraKeys(for: .deepInfra)),
+            (.nvidia, extraKeys(for: .nvidia)),
+            (.vercel, extraKeys(for: .vercel)),
+            (.zai, extraKeys(for: .zai)),
+            (.claude, extraKeys(for: .claude)),
+        ]
+        for pool in pools {
+            if let index = sources.firstIndex(where: { $0.kind == pool.kind }) {
+                sources[index].extraKeys = pool.keys.isEmpty ? nil : pool.keys
+            }
+        }
+    }
+
     // MARK: - Custom providers
 
     var customSources: [ModelSource] { sources.filter { $0.kind == .custom } }
@@ -642,7 +774,8 @@ final class ModelSourcesStore: ObservableObject {
         apiProtocol: ModelSource.APIProtocol,
         apiKey rawKey: String,
         priority: Int? = nil,
-        models: [SourceModel]
+        models: [SourceModel],
+        extraKeys rawExtraKeys: [String] = []
     ) -> String? {
         let identifier = rawIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
         if let problem = Self.customIdentifierProblem(identifier, sources: sources, excluding: originalID) {
@@ -663,6 +796,15 @@ final class ModelSourcesStore: ObservableObject {
         let existingIndex = originalID.flatMap { original in
             sources.firstIndex { $0.kind == .custom && $0.id == original }
         }
+        // Same cleaning as the store-level pools: trimmed, deduplicated, no
+        // empty lines, and the primary key never rides along as an extra.
+        var cleanedExtras: [String] = []
+        for raw in rawExtraKeys {
+            let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !value.isEmpty, value != key, !cleanedExtras.contains(value) {
+                cleanedExtras.append(value)
+            }
+        }
         let source = ModelSource(
             id: identifier,
             kind: .custom,
@@ -672,7 +814,8 @@ final class ModelSourcesStore: ObservableObject {
             enabled: existingIndex.map { sources[$0].enabled } ?? true,
             models: normalizedModels,
             apiProtocol: apiProtocol,
-            priority: priority
+            priority: priority,
+            extraKeys: cleanedExtras.isEmpty ? nil : cleanedExtras
         )
         if let index = existingIndex {
             sources[index] = source
@@ -1991,13 +2134,13 @@ final class ModelSourcesStore: ObservableObject {
             }
             if source.kind == .localAI {
                 // Local AI is routed to the local llama-server instance
-                let key = source.apiKey.isEmpty ? "melon-local" : source.apiKey
+                let keys = [source.apiKey.isEmpty ? "melon-local" : source.apiKey]
                 // The local engine must bypass the egress proxy: a SOCKS5
                 // proxy refuses 127.0.0.1, so every local call would fail with
                 // a transport error before reaching llama-server.
                 compatBlocks.append(block(name: "melon-local-ai",
                                           baseURL: source.baseURL,
-                                          key: key,
+                                          keys: keys,
                                           models: selected,
                                           headers: nil,
                                           proxyURL: "direct",
@@ -2006,21 +2149,21 @@ final class ModelSourcesStore: ObservableObject {
             }
             if source.kind == .claude {
                 // Only the explicit API-key fallback needs a config block.
-                let key = source.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !key.isEmpty else { continue }
-                claudeBlocks.append(claudeBlock(source: source, key: key, models: selected))
+                let keys = source.keyPool
+                guard !keys.isEmpty else { continue }
+                claudeBlocks.append(claudeBlock(source: source, keys: keys, models: selected))
                 continue
             }
             if source.kind == .custom {
-                let key = source.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !key.isEmpty else { continue }
+                let keys = source.keyPool
+                guard !keys.isEmpty else { continue }
                 let protocolType = source.effectiveProtocol
                 let baseURL = Self.gatewayBaseURL(baseURL: source.baseURL, apiProtocol: protocolType)
                 switch protocolType {
                 case .openAIChat:
                     compatBlocks.append(block(name: source.id,
                                               baseURL: baseURL,
-                                              key: key,
+                                              keys: keys,
                                               models: selected,
                                               headers: source.headers ?? Self.defaultProviderHeaders,
                                               priority: source.priority,
@@ -2028,20 +2171,20 @@ final class ModelSourcesStore: ObservableObject {
                 case .openAIResponses:
                     codexBlocks.append(block(name: source.id,
                                              baseURL: baseURL,
-                                             key: key,
+                                             keys: keys,
                                              models: selected,
                                              headers: source.headers ?? Self.defaultProviderHeaders,
                                              priority: source.priority,
                                              openRouterVariants: false))
                 case .anthropic:
                     claudeBlocks.append(claudeBlock(source: source,
-                                                    key: key,
+                                                    keys: keys,
                                                     models: selected,
                                                     baseURL: baseURL))
                 case .gemini:
                     geminiBlocks.append(block(name: source.id,
                                               baseURL: baseURL,
-                                              key: key,
+                                              keys: keys,
                                               models: selected,
                                               headers: source.headers ?? Self.defaultProviderHeaders,
                                               priority: source.priority,
@@ -2050,8 +2193,8 @@ final class ModelSourcesStore: ObservableObject {
                 continue
             }
             if source.kind == .commandCode {
-                let key = source.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !key.isEmpty else { continue }
+                let keys = source.keyPool
+                guard !keys.isEmpty else { continue }
                 // Claude ids are served only through the Anthropic `/messages`
                 // endpoint, so they need the `claude` upstream; every other
                 // model speaks `/chat/completions`.
@@ -2060,7 +2203,7 @@ final class ModelSourcesStore: ObservableObject {
                 if !openAIModels.isEmpty {
                     compatBlocks.append(block(name: source.id,
                                               baseURL: source.baseURL,
-                                              key: key,
+                                              keys: keys,
                                               models: openAIModels,
                                               headers: source.headers ?? Self.defaultProviderHeaders,
                                               priority: source.priority,
@@ -2069,13 +2212,13 @@ final class ModelSourcesStore: ObservableObject {
                 if !anthropicModels.isEmpty {
                     claudeBlocks.append(claudeBlock(name: "\(source.id)-anthropic",
                                                     source: source,
-                                                    key: key,
+                                                    keys: keys,
                                                     models: anthropicModels))
                 }
                 continue
             }
-            let key = source.apiKey
-            guard !key.isEmpty else { continue }
+            let keys = source.keyPool
+            guard !keys.isEmpty else { continue }
             if source.kind == .openCode {
                 // Go models ride the Go endpoints (billed against the Go plan);
                 // the generic surface would charge console credits instead.
@@ -2084,7 +2227,7 @@ final class ModelSourcesStore: ObservableObject {
                 if !goModels.isEmpty {
                     compatBlocks.append(block(name: "opencode-go",
                                               baseURL: Self.openCodeGoBaseURL,
-                                              key: key,
+                                              keys: keys,
                                               models: goModels,
                                               headers: Self.openCodeHeaders,
                                               openRouterVariants: false))
@@ -2092,7 +2235,7 @@ final class ModelSourcesStore: ObservableObject {
                 if !genericModels.isEmpty {
                     compatBlocks.append(block(name: source.id,
                                               baseURL: source.baseURL,
-                                              key: key,
+                                              keys: keys,
                                               models: genericModels,
                                               headers: Self.openCodeHeaders,
                                               openRouterVariants: false))
@@ -2101,7 +2244,7 @@ final class ModelSourcesStore: ObservableObject {
             }
             compatBlocks.append(block(name: source.id,
                                       baseURL: source.baseURL,
-                                      key: key,
+                                      keys: keys,
                                       models: selected,
                                       headers: source.headers ?? Self.defaultProviderHeaders,
                                       priority: source.priority,
@@ -2148,7 +2291,7 @@ final class ModelSourcesStore: ObservableObject {
     private nonisolated static func claudeBlock(
         name: String? = nil,
         source: ModelSource,
-        key: String,
+        keys: [String],
         models: [SourceModel],
         baseURL: String? = nil
     ) -> String {
@@ -2165,10 +2308,13 @@ final class ModelSourcesStore: ObservableObject {
             }
         }
         lines.append("      keys:")
-        lines.append("        - api-key: \"\(yamlEscape(key))\"")
+        for key in keys {
+            lines.append("        - api-key: \"\(yamlEscape(key))\"")
+        }
         // A Claude key carries `priority` on the key, not on the provider
         // entry, so it has to be emitted one level deeper than the
-        // openai-compatibility block does.
+        // openai-compatibility block does. It belongs to the head key: the
+        // rest of the pool only joins the rotation.
         if let priority = source.priority, priority != 0 {
             lines.append("          priority: \(priority)")
         }
@@ -2186,11 +2332,15 @@ final class ModelSourcesStore: ObservableObject {
         return lines.joined(separator: "\n")
     }
 
-    /// One `openai-compatibility` entry.
+    /// One `openai-compatibility` entry. `keys` is the provider's pool: one
+    /// `- api-key:` entry per key, order preserved. The engine treats every
+    /// entry as a separate credential and rotates the pool with the
+    /// configured routing strategy; under fill-first the head key drains
+    /// before the next one starts.
     private nonisolated static func block(
         name: String,
         baseURL: String,
-        key: String,
+        keys: [String],
         models: [SourceModel],
         headers: [String: String]?,
         proxyURL: String? = nil,
@@ -2213,9 +2363,11 @@ final class ModelSourcesStore: ObservableObject {
             }
         }
         lines.append("      keys:")
-        lines.append("        - api-key: \"\(Self.yamlEscape(key))\"")
-        if let proxyURL, !proxyURL.isEmpty {
-            lines.append("          proxy-url: \"\(Self.yamlEscape(proxyURL))\"")
+        for (index, key) in keys.enumerated() {
+            lines.append("        - api-key: \"\(Self.yamlEscape(key))\"")
+            if index == 0, let proxyURL, !proxyURL.isEmpty {
+                lines.append("          proxy-url: \"\(Self.yamlEscape(proxyURL))\"")
+            }
         }
         lines.append("      models:")
         for model in models {

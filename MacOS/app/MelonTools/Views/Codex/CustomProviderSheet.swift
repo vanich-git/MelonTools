@@ -100,6 +100,8 @@ struct CustomProviderDraft: Identifiable {
     var apiKey = ""
     var priority = ""
     var models: [SourceModel] = []
+    /// Extras as editable text: one key per line, order preserved.
+    var extraKeysText = ""
 
     init(source: ModelSource?) {
         originalID = source?.id
@@ -110,6 +112,7 @@ struct CustomProviderDraft: Identifiable {
         apiKey = source?.apiKey ?? ""
         priority = source?.priority.map(String.init) ?? ""
         models = source?.models ?? []
+        extraKeysText = (source?.extraKeys ?? []).joined(separator: "\n")
     }
 }
 
@@ -121,6 +124,7 @@ struct CustomProviderResult {
     var apiKey: String
     var priority: Int?
     var models: [SourceModel]
+    var extraKeys: [String]
 }
 
 /// One sheet for both create and edit. Field order and wording follow the
@@ -136,6 +140,7 @@ struct CustomProviderSheet: View {
     @State private var baseURL: String
     @State private var apiProtocol: ModelSource.APIProtocol
     @State private var apiKey: String
+    @State private var extraKeysText: String
     @State private var priority: String
     @State private var models: [SourceModel]
     @State private var isFetching = false
@@ -153,6 +158,7 @@ struct CustomProviderSheet: View {
         _baseURL = State(initialValue: draft.baseURL)
         _apiProtocol = State(initialValue: draft.apiProtocol)
         _apiKey = State(initialValue: draft.apiKey)
+        _extraKeysText = State(initialValue: draft.extraKeysText)
         _priority = State(initialValue: draft.priority)
         _models = State(initialValue: draft.models)
     }
@@ -284,6 +290,15 @@ struct CustomProviderSheet: View {
                             .disabled(apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || baseURLProblem != nil || isFetching)
                         }
                         footnote(L("The key is stored in the app settings and written only to the local gateway config."), color: MTTheme.textTertiary)
+                    }
+
+                    VStack(alignment: .leading, spacing: MTTheme.s2) {
+                        fieldLabel(L("Extra keys"))
+                        TextEditor(text: $extraKeysText)
+                            .font(MTTheme.mono(11))
+                            .frame(maxWidth: 360, minHeight: 46, maxHeight: 46)
+                            .scrollContentBackground(.hidden)
+                        footnote(L("One key per line. The pool is the primary key plus these, in line order; the engine rotates it."), color: MTTheme.textTertiary)
                     }
 
                     VStack(alignment: .leading, spacing: MTTheme.s2) {
@@ -526,7 +541,11 @@ struct CustomProviderSheet: View {
             apiProtocol: apiProtocol,
             apiKey: apiKey.trimmingCharacters(in: .whitespacesAndNewlines),
             priority: Int(priority.trimmingCharacters(in: .whitespacesAndNewlines)),
-            models: models
+            models: models,
+            extraKeys: extraKeysText
+                .split(separator: "\n", omittingEmptySubsequences: true)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
         )
         error = onSave(result)
         if error == nil { dismiss() }

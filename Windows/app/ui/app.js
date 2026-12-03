@@ -551,6 +551,7 @@ function render(force) {
 function sectionLoads(section) {
   if (section === "scheduler" && !S.scheduler && !S.schedulerError) A.schedulerLoad();
   if (section === "usage" && !S.usageLoaded) A.usageLoad();
+  if (section === "providers" && !S.keyHealthLoaded) A.keyHealthLoad();
   // The Balances card reads the same provider snapshots as Providers, so both
   // screens share one set of IPC calls instead of duplicating the probes.
   if (section === "usage" && !S.providers && String((S.settings && S.settings.openrouterKey) || "").trim()) {

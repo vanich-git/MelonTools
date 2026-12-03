@@ -169,6 +169,22 @@ struct CodexControlCard: View {
                 .font(MTTheme.mono(10))
                 .foregroundStyle(MTTheme.textSecondary)
 
+            if store.routingStrategy == .scored {
+                HStack(spacing: MTTheme.s3) {
+                    Text(L("Weight set"))
+                        .font(MTTheme.mono(10))
+                        .foregroundStyle(MTTheme.textSecondary)
+                        .frame(width: 130, alignment: .leading)
+                    Spacer()
+                    MTSelect(selection: $store.scoringMode, options: CodexScoringMode.allCases.map {
+                        ($0, $0.title)
+                    }, width: 260)
+                }
+                Text(store.scoringMode.hint)
+                    .font(MTTheme.mono(10))
+                    .foregroundStyle(MTTheme.textSecondary)
+            }
+
             if let note = store.routingNote {
                 noteLine(note, color: MTTheme.gold, icon: "arrow.triangle.branch")
             }
@@ -194,7 +210,7 @@ struct CodexControlCard: View {
                     }
                 }
                 MTGlassButton(title: L("Apply routing"), systemImage: "checkmark", tint: MTTheme.emerald, prominent: true, isLoading: gateway.isStarting) {
-                    Task { await gateway.applyRouting(accounts: store.accounts, priorities: store.effectivePriorities()) }
+                    Task { await gateway.applyRouting(accounts: store.accounts, priorities: store.effectivePriorities(), weights: store.effectiveWeights()) }
                 }
                 Spacer()
                 Text(String(format: L("%d account(s) in the pool"), resolution.orderedIds.count))

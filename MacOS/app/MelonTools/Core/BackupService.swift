@@ -734,6 +734,7 @@ enum BackupService {
         "quotaRefreshInterval",
         "quotaNotifications",
         "poolSwitchNotifications",
+        "keyHealthNotifications",
         "taskNotifications",
         "codexRoutingStrategy",
         "accountPriorityOrder",
@@ -753,7 +754,7 @@ enum BackupService {
         switch key {
         case "gatewayPort", "quotaRefreshInterval":
             return .integer
-        case "gatewayAutoStart", "gatewayStopOnQuit", "quotaNotifications", "poolSwitchNotifications", "taskNotifications":
+        case "gatewayAutoStart", "gatewayStopOnQuit", "quotaNotifications", "poolSwitchNotifications", "keyHealthNotifications", "taskNotifications":
             return .bool
         case "codexRoutingStrategy", "codexHome", "appLanguage":
             return .string

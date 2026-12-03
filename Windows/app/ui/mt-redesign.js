@@ -1528,6 +1528,8 @@ function strategyOptions() {
     ["planHighFirst", "strategyPlanHigh", "strategyHintPlanHigh"],
     ["planLowFirst", "strategyPlanLow", "strategyHintPlanLow"],
     ["expirySoonFirst", "strategyExpiry", "strategyHintExpiry"],
+    ["survivalFirst", "strategySurvival", "strategyHintSurvival"],
+    ["scored", "strategyScored", "strategyHintScored"],
     ["custom", "strategyCustom", "strategyHintCustom"],
   ];
 }
@@ -1535,6 +1537,34 @@ function strategyOptions() {
 function strategyHint(strategy) {
   const entry = strategyOptions().find(([value]) => value === strategy);
   return t(entry ? entry[2] : "strategyHintAuto");
+}
+
+/// Weight sets of the `scored` strategy — mode packs in OmniRoute terms.
+const SCORING_MODES = [
+  ["shipFast", "scoringShipFast", "scoringShipFastHint"],
+  ["costSaver", "scoringCostSaver", "scoringCostSaverHint"],
+  ["qualityFirst", "scoringQualityFirst", "scoringQualityFirstHint"],
+  ["reliabilityFirst", "scoringReliabilityFirst", "scoringReliabilityFirstHint"],
+  ["chaos", "scoringChaos", "scoringChaosHint"],
+];
+
+function scoringHint(mode) {
+  const entry = SCORING_MODES.find(([id]) => id === mode);
+  return t(entry ? entry[2] : "scoringShipFastHint");
+}
+
+/// The pack picker, shown only while the `scored` strategy is active.
+function scoringModeSelect(strategy, current) {
+  if (strategy !== "scored") return "";
+  const value = SCORING_MODES.some(([id]) => id === current) ? current : "shipFast";
+  return `<div class="row">
+    <span class="stat-label">${esc(t("scoringMode"))}</span>
+    <span class="spacer"></span>
+    <select data-action="setScoringMode" data-on="change">
+      ${SCORING_MODES.map(([id, key, hint]) => `<option value="${id}" ${value === id ? "selected" : ""} title="${esc(t(hint))}">${esc(t(key))}</option>`).join("")}
+    </select>
+  </div>
+  <div class="footnote" style="margin:0">${esc(scoringHint(value))}</div>`;
 }
 
 function strategySelect(current) {
@@ -1604,6 +1634,7 @@ function miniApiCard() {
       ${strategySelect(routing.strategy)}
     </div>
     <div class="footnote" style="margin:0">${esc(strategyHint(routing.strategy))}</div>
+    ${scoringModeSelect(routing.strategy, routing.scoringMode)}
     ${ttl}
     <div class="row mini-actions">
       <button class="btn small" data-action="codexOpen" ${S.busy.launch ? "disabled" : ""}>${routeIsMelon ? t("openCodex") : t("launchCodex")}</button>
@@ -1878,7 +1909,13 @@ function providerRouteMeta(id) {
 function providerKeyValue(settings, id) {
   const field = PROVIDER_KEY_FIELDS[id];
   if (!field) return "";
-  return String(settings[field.field] || "").trim();
+  const primary = String(settings[field.field] || "").trim();
+  if (primary) return primary;
+  // A pool configured with extras only is still a working provider.
+  const pool = settings[`${field.field}s`];
+  return Array.isArray(pool)
+    ? pool.map((key) => String(key || "").trim()).find(Boolean) || ""
+    : "";
 }
 
 function providerRowSubtitle(id) {
@@ -2440,6 +2477,7 @@ function apiPage() {
         ${strategySelect(orderingState().strategy)}
       </div>
       <div class="footnote">${esc(strategyHint(orderingState().strategy))}</div>
+      ${scoringModeSelect(orderingState().strategy, orderingState().scoringMode)}
       ${priorityList()}
       <div class="row">
         ${(S.accounts || []).length > 1 ? `<button class="ghost small" data-action="resetOrder">${t("resetOrder")}</button>` : ""}
@@ -2719,6 +2757,7 @@ function settingsPage() {
       <label class="card-toggle"><input type="checkbox" ${settings.notifyScheduler !== false ? "checked" : ""} data-action="notifyDetailToggle" data-id="notifyScheduler" data-on="change"> ${t("notifyScheduler")}</label>
       <label class="card-toggle"><input type="checkbox" ${settings.notifyQuotaReset !== false ? "checked" : ""} data-action="notifyDetailToggle" data-id="notifyQuotaReset" data-on="change"> ${t("notifyQuotaReset")}</label>
       <label class="card-toggle"><input type="checkbox" ${settings.notifyPoolSwitch === true ? "checked" : ""} data-action="notifyDetailToggle" data-id="notifyPoolSwitch" data-on="change"> ${t("notifyPoolSwitch")}</label>
+      <label class="card-toggle"><input type="checkbox" ${settings.notifyKeyHealth === true ? "checked" : ""} data-action="notifyDetailToggle" data-id="notifyKeyHealth" data-on="change"> ${t("notifyKeyHealth")}</label>
     </div>
     <div class="footnote">${t("notificationsHint")}</div>
   </div>

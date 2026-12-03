@@ -45,6 +45,11 @@ pub struct CustomProvider {
     pub base_url: String,
     pub protocol: String,
     pub api_key: String,
+    /// Extra API keys beyond `api_key`. The canonical pool is the merge of
+    /// both forms (primary first, deduplicated), see [`merged_keys`]; the
+    /// engine receives the whole pool in the provider's `keys:` list and
+    /// rotates it with the configured routing strategy.
+    pub api_keys: Vec<String>,
     pub enabled: bool,
     pub models: Vec<CustomProviderModel>,
     /// Selection tier for this provider. The engine prefers the highest tier
@@ -132,6 +137,19 @@ pub struct Settings {
     pub nvidia_key: String,
     pub vercel_key: String,
     pub zai_key: String,
+    /// Extra API keys per provider (`openrouterKeys`, `zaiKeys`, ...). The
+    /// legacy `*_key` field stays the primary key for older builds and the
+    /// renderer; the canonical pool merges both forms, see [`merged_keys`],
+    /// and the engine rotates the pool with the configured routing strategy.
+    pub openrouter_keys: Vec<String>,
+    pub opencode_keys: Vec<String>,
+    pub commandcode_keys: Vec<String>,
+    pub deepinfra_keys: Vec<String>,
+    pub nvidia_keys: Vec<String>,
+    pub vercel_keys: Vec<String>,
+    pub zai_keys: Vec<String>,
+    /// Anthropic console API keys beyond `claude_api_key`.
+    pub claude_keys: Vec<String>,
     /// opencode / commandcode / openrouter / deepinfra / vercel / zai
     /// upstreams in the gateway config.
     pub opencode_enabled: bool,
@@ -165,8 +183,12 @@ pub struct Settings {
     /// and management calls authenticate with it. Generated once, persisted.
     pub management_secret: String,
     /// Routing: auto | quotaHighFirst | quotaLowFirst | planHighFirst |
-    /// planLowFirst | expirySoonFirst | custom
+    /// planLowFirst | expirySoonFirst | survivalFirst | scored | custom
     pub routing_strategy: String,
+    /// Weight set of the `scored` routing strategy: shipFast | costSaver |
+    /// qualityFirst | reliabilityFirst | chaos. Ignored by every other
+    /// strategy.
+    pub scoring_mode: String,
     /// Gateway strategy written to `config.yaml`: weighted | roundRobin |
     /// fillFirst. Separate from `routing_strategy`, which orders the accounts
     /// inside the pool before the engine ever sees them.
@@ -199,6 +221,10 @@ pub struct Settings {
     /// blocked. Opt-in: it narrates a handover the user did not ask for.
     #[serde(default)]
     pub notify_pool_switch: bool,
+    /// Toast when a provider credential trips the key-health breaker. Opt-in
+    /// for the same reason: the engine already routes around the failure.
+    #[serde(default)]
+    pub notify_key_health: bool,
     /// Account id that led the routing order after the last quota pass.
     #[serde(default)]
     pub pool_leader_id: Option<String>,
@@ -295,6 +321,14 @@ impl Default for Settings {
             nvidia_key: String::new(),
             vercel_key: String::new(),
             zai_key: String::new(),
+            openrouter_keys: Vec::new(),
+            opencode_keys: Vec::new(),
+            commandcode_keys: Vec::new(),
+            deepinfra_keys: Vec::new(),
+            nvidia_keys: Vec::new(),
+            vercel_keys: Vec::new(),
+            zai_keys: Vec::new(),
+            claude_keys: Vec::new(),
             opencode_enabled: true,
             commandcode_enabled: true,
             deepinfra_enabled: true,
@@ -313,6 +347,7 @@ impl Default for Settings {
             custom_providers: Vec::new(),
             management_secret: String::new(),
             routing_strategy: "auto".to_string(),
+            scoring_mode: "shipFast".to_string(),
             gateway_strategy: "weighted".to_string(),
             priority_order: Vec::new(),
             session_affinity: true,
@@ -326,6 +361,7 @@ impl Default for Settings {
             notify_scheduler: true,
             notify_quota_reset: true,
             notify_pool_switch: false,
+            notify_key_health: false,
             pool_leader_id: None,
             pool_switch_notified: None,
             pool_switch_notified_at: None,
@@ -424,6 +460,81 @@ pub fn merge_user_payload(payload: Settings, before: &Settings, current: &Settin
     // The one-shot timeout migration marker is app-managed too: a UI payload
     // never carries it, so reading it from the payload would re-run the bump.
     merged.stream_timeout_migrated_180 = current.stream_timeout_migrated_180;
+    // When the UI edits the primary key of a provider pool without touching
+    // the extras, the replaced key must not linger in the pool: the edit
+    // reads as a replacement, not an addition. An untouched pool (payload
+    // extras equal to the snapshot) keeps whatever the live state has.
+    for (primary, extras, before_primary, before_extras) in [
+        (
+            &mut merged.openrouter_key,
+            &mut merged.openrouter_keys,
+            &before.openrouter_key,
+            &before.openrouter_keys,
+        ),
+        (
+            &mut merged.opencode_key,
+            &mut merged.opencode_keys,
+            &before.opencode_key,
+            &before.opencode_keys,
+        ),
+        (
+            &mut merged.commandcode_key,
+            &mut merged.commandcode_keys,
+            &before.commandcode_key,
+            &before.commandcode_keys,
+        ),
+        (
+            &mut merged.deepinfra_key,
+            &mut merged.deepinfra_keys,
+            &before.deepinfra_key,
+            &before.deepinfra_keys,
+        ),
+        (
+            &mut merged.nvidia_key,
+            &mut merged.nvidia_keys,
+            &before.nvidia_key,
+            &before.nvidia_keys,
+        ),
+        (
+            &mut merged.vercel_key,
+            &mut merged.vercel_keys,
+            &before.vercel_key,
+            &before.vercel_keys,
+        ),
+        (
+            &mut merged.zai_key,
+            &mut merged.zai_keys,
+            &before.zai_key,
+            &before.zai_keys,
+        ),
+        (
+            &mut merged.claude_api_key,
+            &mut merged.claude_keys,
+            &before.claude_api_key,
+            &before.claude_keys,
+        ),
+    ] {
+        if primary != before_primary && extras == before_extras {
+            extras.retain(|key| key != before_primary);
+        }
+    }
+    // Same replacement semantics for user-defined providers, matched by id.
+    for provider in &mut merged.custom_providers {
+        let Some(before_provider) = before
+            .custom_providers
+            .iter()
+            .find(|candidate| candidate.id == provider.id)
+        else {
+            continue;
+        };
+        if provider.api_key != before_provider.api_key
+            && provider.api_keys == before_provider.api_keys
+        {
+            provider
+                .api_keys
+                .retain(|key| key != &before_provider.api_key);
+        }
+    }
     carry_provider_models(&mut merged, current);
     merged
 }
@@ -487,6 +598,7 @@ pub fn load_from(path: &std::path::Path) -> Settings {
             Settings::default()
         });
     unprotect_secrets(&mut s);
+    sync_key_pools(&mut s);
     crate::proxy::configure(&s);
     if let Some(found) = crate::schema::file_version(path) {
         if found > crate::schema::CURRENT {
@@ -503,6 +615,9 @@ pub fn load_from(path: &std::path::Path) -> Settings {
     }
     if s.routing_strategy.is_empty() {
         s.routing_strategy = "auto".to_string();
+    }
+    if s.scoring_mode.is_empty() {
+        s.scoring_mode = "shipFast".to_string();
     }
     if s.gateway_strategy.is_empty() {
         s.gateway_strategy = "weighted".to_string();
@@ -540,6 +655,7 @@ pub fn save_to(path: &std::path::Path, s: &Settings) -> Result<(), String> {
     let mut stored = s.clone();
     stored.schema_version = crate::schema::CURRENT;
     stored.schema_error = None;
+    sync_key_pools(&mut stored);
     protect_secrets(&mut stored)?;
     crate::proxy::configure(s);
     if let Some(dir) = path.parent() {
@@ -567,15 +683,118 @@ fn secret_fields(s: &mut Settings) -> [&mut String; 10] {
     ]
 }
 
+/// The canonical API-key pool of one provider: the legacy primary key first,
+/// then the extras, trimmed, deduplicated, order preserved. Empty and
+/// duplicate entries never reach the engine config.
+fn merged_keys(primary: &str, extras: &[String]) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    let primary = primary.trim();
+    if !primary.is_empty() {
+        keys.push(primary.to_string());
+    }
+    for key in extras {
+        let key = key.trim();
+        if !key.is_empty() && !keys.iter().any(|known| known == key) {
+            keys.push(key.to_string());
+        }
+    }
+    keys
+}
+
+/// Store the canonical pool back into both forms: the legacy `*_key` field
+/// carries the first key so older builds and the renderer keep working, the
+/// array carries every key. Runs after every load and before every save.
+fn write_key_pool(primary: &mut String, extras: &mut Vec<String>) {
+    let pool = merged_keys(primary, extras);
+    *primary = pool.first().cloned().unwrap_or_default();
+    *extras = pool;
+}
+
+/// Rebuild every provider key pool from its two storage forms.
+pub fn sync_key_pools(s: &mut Settings) {
+    write_key_pool(&mut s.openrouter_key, &mut s.openrouter_keys);
+    write_key_pool(&mut s.opencode_key, &mut s.opencode_keys);
+    write_key_pool(&mut s.commandcode_key, &mut s.commandcode_keys);
+    write_key_pool(&mut s.deepinfra_key, &mut s.deepinfra_keys);
+    write_key_pool(&mut s.nvidia_key, &mut s.nvidia_keys);
+    write_key_pool(&mut s.vercel_key, &mut s.vercel_keys);
+    write_key_pool(&mut s.zai_key, &mut s.zai_keys);
+    write_key_pool(&mut s.claude_api_key, &mut s.claude_keys);
+    for provider in &mut s.custom_providers {
+        write_key_pool(&mut provider.api_key, &mut provider.api_keys);
+    }
+}
+
+impl Settings {
+    /// The API-key pool of a built-in provider as the gateway config should
+    /// render it. Order decides consumption under the fill-first engine
+    /// strategy, so the legacy primary key is always the head.
+    pub fn openrouter_key_pool(&self) -> Vec<String> {
+        merged_keys(&self.openrouter_key, &self.openrouter_keys)
+    }
+
+    pub fn opencode_key_pool(&self) -> Vec<String> {
+        merged_keys(&self.opencode_key, &self.opencode_keys)
+    }
+
+    pub fn commandcode_key_pool(&self) -> Vec<String> {
+        merged_keys(&self.commandcode_key, &self.commandcode_keys)
+    }
+
+    pub fn deepinfra_key_pool(&self) -> Vec<String> {
+        merged_keys(&self.deepinfra_key, &self.deepinfra_keys)
+    }
+
+    pub fn nvidia_key_pool(&self) -> Vec<String> {
+        merged_keys(&self.nvidia_key, &self.nvidia_keys)
+    }
+
+    pub fn vercel_key_pool(&self) -> Vec<String> {
+        merged_keys(&self.vercel_key, &self.vercel_keys)
+    }
+
+    pub fn zai_key_pool(&self) -> Vec<String> {
+        merged_keys(&self.zai_key, &self.zai_keys)
+    }
+
+    pub fn claude_key_pool(&self) -> Vec<String> {
+        merged_keys(&self.claude_api_key, &self.claude_keys)
+    }
+}
+
+impl CustomProvider {
+    /// The API-key pool as the gateway config should render it.
+    pub fn api_key_pool(&self) -> Vec<String> {
+        merged_keys(&self.api_key, &self.api_keys)
+    }
+}
+
 fn protect_secrets(s: &mut Settings) -> Result<(), String> {
     for field in secret_fields(s) {
         let protected = dpapi::protect(field.as_str())?;
         *field = protected;
     }
-    // Custom provider keys are dynamic, so they cannot live in the fixed
-    // secret_fields array. Encrypt them with the same helper.
+    // Key pools are dynamic, so they cannot live in the fixed secret_fields
+    // array. Encrypt every entry with the same helper.
+    for list in [
+        &mut s.openrouter_keys,
+        &mut s.opencode_keys,
+        &mut s.commandcode_keys,
+        &mut s.deepinfra_keys,
+        &mut s.nvidia_keys,
+        &mut s.vercel_keys,
+        &mut s.zai_keys,
+        &mut s.claude_keys,
+    ] {
+        for key in list.iter_mut() {
+            *key = dpapi::protect(key.as_str())?;
+        }
+    }
     for provider in &mut s.custom_providers {
         provider.api_key = dpapi::protect(provider.api_key.as_str())?;
+        for key in &mut provider.api_keys {
+            *key = dpapi::protect(key.as_str())?;
+        }
     }
     Ok(())
 }
@@ -588,8 +807,25 @@ fn unprotect_secrets(s: &mut Settings) {
         let plaintext = dpapi::unprotect(field.as_str()).unwrap_or_default();
         *field = plaintext;
     }
+    for list in [
+        &mut s.openrouter_keys,
+        &mut s.opencode_keys,
+        &mut s.commandcode_keys,
+        &mut s.deepinfra_keys,
+        &mut s.nvidia_keys,
+        &mut s.vercel_keys,
+        &mut s.zai_keys,
+        &mut s.claude_keys,
+    ] {
+        for key in list.iter_mut() {
+            *key = dpapi::unprotect(key.as_str()).unwrap_or_default();
+        }
+    }
     for provider in &mut s.custom_providers {
         provider.api_key = dpapi::unprotect(provider.api_key.as_str()).unwrap_or_default();
+        for key in &mut provider.api_keys {
+            *key = dpapi::unprotect(key.as_str()).unwrap_or_default();
+        }
     }
 }
 
@@ -897,6 +1133,7 @@ mod tests {
             base_url: "https://relay.example/v1".to_string(),
             protocol: "openai-chat".to_string(),
             api_key: "sk-test".to_string(),
+            api_keys: Vec::new(),
             enabled: true,
             models: vec![super::CustomProviderModel {
                 id: "gpt-5".to_string(),
@@ -998,5 +1235,93 @@ mod tests {
         assert_eq!(old.local_idle_unload_seconds, 0);
         assert_eq!(old.local_models_max, 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn key_pools_merge_legacy_primary_and_extras() {
+        let mut s = Settings {
+            zai_key: "zai-one".to_string(),
+            zai_keys: vec![
+                "zai-one".to_string(),
+                " zai-three ".to_string(),
+                String::new(),
+                "zai-one".to_string(),
+            ],
+            ..Default::default()
+        };
+        super::sync_key_pools(&mut s);
+        assert_eq!(s.zai_key_pool(), vec!["zai-one", "zai-three"]);
+        assert_eq!(s.zai_key, "zai-one");
+        assert_eq!(
+            s.zai_keys,
+            vec!["zai-one".to_string(), "zai-three".to_string()]
+        );
+
+        // Only the array is present: the legacy field becomes its head, so an
+        // older build keeps seeing a primary key.
+        let mut array_only = Settings {
+            claude_keys: vec!["sk-ant-two".to_string(), "sk-ant-one".to_string()],
+            ..Default::default()
+        };
+        super::sync_key_pools(&mut array_only);
+        assert_eq!(array_only.claude_api_key, "sk-ant-two");
+        assert_eq!(
+            array_only.claude_key_pool(),
+            vec!["sk-ant-two", "sk-ant-one"]
+        );
+    }
+
+    #[test]
+    fn saved_settings_roundtrip_extra_keys_with_dpapi() {
+        let dir = std::env::temp_dir().join(format!("mt-keypool-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let s = Settings {
+            zai_key: "zai-one".to_string(),
+            zai_keys: vec!["zai-one".to_string(), "zai-two".to_string()],
+            custom_providers: vec![super::CustomProvider {
+                id: "acme".to_string(),
+                name: "Acme".to_string(),
+                base_url: "https://relay.example/v1".to_string(),
+                protocol: "openai-chat".to_string(),
+                api_key: "acme-one".to_string(),
+                api_keys: vec!["acme-one".to_string(), "acme-two".to_string()],
+                enabled: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        super::save_to(&path, &s).unwrap();
+        let loaded = super::load_from(&path);
+        assert_eq!(
+            loaded.zai_key_pool(),
+            vec!["zai-one".to_string(), "zai-two".to_string()]
+        );
+        assert_eq!(
+            loaded.custom_providers[0].api_key_pool(),
+            vec!["acme-one".to_string(), "acme-two".to_string()]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replacing_the_primary_key_replaces_it_in_the_pool_too() {
+        // The renderer only edits the legacy field; the replaced key must not
+        // linger in the pool as an extra after the merge and a sync.
+        let before = Settings {
+            zai_key: "zai-old".to_string(),
+            zai_keys: vec!["zai-old".to_string(), "zai-two".to_string()],
+            ..Default::default()
+        };
+        let mut payload = before.clone();
+        payload.zai_key = "zai-new".to_string();
+        let merged = super::merge_user_payload(payload, &before, &before);
+        assert_eq!(merged.zai_keys, vec!["zai-two".to_string()]);
+        let mut merged = merged;
+        super::sync_key_pools(&mut merged);
+        assert_eq!(
+            merged.zai_key_pool(),
+            vec!["zai-new".to_string(), "zai-two".to_string()]
+        );
     }
 }

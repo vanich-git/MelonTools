@@ -55,6 +55,8 @@ function claudeCard(settings) {
       <label class="field">${t("claudeKey")}
         <input type="password" id="claude-key" value="${esc(settings.claudeApiKey || "")}" placeholder="sk-ant-…">
       </label>
+      ${extraKeysField("claude", settings, "claudeKeys", settings.claudeApiKey)}
+      ${keyHealthChips("claude", settings)}
       <div class="row">
         <label class="field" style="flex-direction:row;align-items:center;gap:6px">
           <input type="checkbox" id="claude-enabled" ${settings.claudeEnabled ? "checked" : ""} data-action="providerToggleChanged" data-on="change">
@@ -368,6 +370,8 @@ function openRouterCard(settings) {
       <label class="field">${t("orKey")}
         <input type="password" id="or-key" value="${esc(settings.openrouterKey || "")}" placeholder="sk-or-v1-…">
       </label>
+      ${extraKeysField("or", settings, "openrouterKeys", settings.openrouterKey)}
+      ${keyHealthChips("openrouter", settings)}
       <div class="row">
         <label class="field" style="flex:1">
           <span>${t("orSort")}</span>
@@ -482,6 +486,8 @@ function openCodeCard(settings) {
       <label class="field">${t("ocKey")}
         <input type="password" id="oc-key" value="${esc(settings.opencodeKey || "")}" placeholder="oc_sk_…">
       </label>
+      ${extraKeysField("oc", settings, "opencodeKeys", settings.opencodeKey)}
+      ${keyHealthChips("opencode", settings)}
       <div class="row">
         <label class="field" style="flex-direction:row;align-items:center;gap:6px">
           <input type="checkbox" id="oc-enabled" ${settings.opencodeEnabled ? "checked" : ""} data-action="providerToggleChanged" data-on="change">
@@ -514,6 +520,8 @@ function commandCodeCard(settings) {
       <label class="field">${t("ccKey")}
         <input type="password" id="cc-key" value="${esc(settings.commandcodeKey || "")}" placeholder="cmd_…">
       </label>
+      ${extraKeysField("cc", settings, "commandcodeKeys", settings.commandcodeKey)}
+      ${keyHealthChips("commandcode", settings)}
       <div class="row">
         <label class="field" style="flex-direction:row;align-items:center;gap:6px">
           <input type="checkbox" id="cc-enabled" ${settings.commandcodeEnabled ? "checked" : ""} data-action="providerToggleChanged" data-on="change">
@@ -543,6 +551,8 @@ function deepInfraCard(settings) {
       <label class="field">${t("diKey")}
         <input type="password" id="di-key" value="${esc(settings.deepinfraKey || "")}" placeholder="di_…">
       </label>
+      ${extraKeysField("di", settings, "deepinfraKeys", settings.deepinfraKey)}
+      ${keyHealthChips("deepinfra", settings)}
       <div class="row">
         <label class="field" style="flex-direction:row;align-items:center;gap:6px">
           <input type="checkbox" id="di-enabled" ${settings.deepinfraEnabled ? "checked" : ""} data-action="providerToggleChanged" data-on="change">
@@ -569,6 +579,8 @@ function nvidiaCard(settings) {
       <label class="field">${t("nvidiaKey")}
         <input type="password" id="nvidia-key" value="${esc(settings.nvidiaKey || "")}" autocomplete="off">
       </label>
+      ${extraKeysField("nvidia", settings, "nvidiaKeys", settings.nvidiaKey)}
+      ${keyHealthChips("nvidia", settings)}
       <div class="row">
         <label class="field" style="flex-direction:row;align-items:center;gap:6px">
           <input type="checkbox" id="nvidia-enabled" ${settings.nvidiaEnabled ? "checked" : ""} data-action="providerToggleChanged" data-on="change">
@@ -602,6 +614,8 @@ function vercelCard(settings) {
       <label class="field">${t("vcKey")}
         <input type="password" id="vc-key" value="${esc(settings.vercelKey || "")}" placeholder="vck_…">
       </label>
+      ${extraKeysField("vc", settings, "vercelKeys", settings.vercelKey)}
+      ${keyHealthChips("vercel", settings)}
       <div class="row">
         <label class="field" style="flex-direction:row;align-items:center;gap:6px">
           <input type="checkbox" id="vc-enabled" ${settings.vercelEnabled ? "checked" : ""} data-action="providerToggleChanged" data-on="change">
@@ -616,6 +630,61 @@ function vercelCard(settings) {
       <div class="footnote">${t("vcHint")}</div>
     </div>
   </div>`;
+}
+
+/// One extra-keys textarea: one key per line, top to bottom. The primary key
+/// stays in the password field; the engine receives primary + these extras
+/// as one rotating pool, so line order is the fill-first consumption order.
+function extraKeysField(id, settings, keysField, primaryValue) {
+  const primary = String(primaryValue || "").trim();
+  const extras = (Array.isArray(settings[keysField]) ? settings[keysField] : [])
+    .map((key) => String(key || "").trim())
+    .filter((key) => key && key !== primary);
+  return `<label class="field">${esc(t("extraKeys"))}
+    <textarea id="${id}-extra-keys" rows="2" placeholder="${esc(t("extraKeysPlaceholder"))}" spellcheck="false" autocomplete="off">${esc(extras.join("\n"))}</textarea>
+    <span class="footnote">${esc(t("extraKeysHint"))}</span>
+  </label>`;
+}
+
+/// Configured pool keys of a provider, primary first: the labels for the
+/// health chips are matched against these tails.
+function providerPoolKeys(provider, settings) {
+  const map = {
+    openrouter: [settings.openrouterKey, settings.openrouterKeys],
+    opencode: [settings.opencodeKey, settings.opencodeKeys],
+    commandcode: [settings.commandcodeKey, settings.commandcodeKeys],
+    deepinfra: [settings.deepinfraKey, settings.deepinfraKeys],
+    nvidia: [settings.nvidiaKey, settings.nvidiaKeys],
+    vercel: [settings.vercelKey, settings.vercelKeys],
+    zai: [settings.zaiKey, settings.zaiKeys],
+    claude: [settings.claudeApiKey, settings.claudeKeys],
+  };
+  const pair = map[provider] || [[], []];
+  return [pair[0]].concat(Array.isArray(pair[1]) ? pair[1] : [])
+    .map((key) => String(key || "").trim())
+    .filter(Boolean);
+}
+
+/// Per-credential health chips from key_health_get. Auth strings arrive
+/// verbatim from telemetry; the friendly label matches a configured pool key
+/// by its tail and falls back to the raw auth.
+function keyHealthChips(provider, settings) {
+  const providers = (S.keyHealth && S.keyHealth.providers) || {};
+  const entries = Object.entries(providers[provider] || {});
+  if (!entries.length) return "";
+  const pool = providerPoolKeys(provider, settings);
+  const chips = entries.map(([auth, info]) => {
+    let label = auth;
+    const hit = pool.findIndex((key) => key.endsWith(auth.slice(-6)) || auth.endsWith(key.slice(-6)));
+    if (hit >= 0) label = `${esc(t("keyLabel"))} #${hit + 1}`;
+    if (label.length > 20) label = `${label.slice(0, 17)}…`;
+    if (info && info.state === "cooling") {
+      const left = Math.max(1, Math.ceil((info.secondsLeft || 0) / 60));
+      return `<span class="pill">${esc(label)} · ${left} ${esc(t("minShort"))}</span>`;
+    }
+    return `<span class="pill ok">${esc(label)}</span>`;
+  });
+  return `<div class="row" style="flex-wrap:wrap;gap:6px">${chips.join("")}</div>`;
 }
 
 // MARK: - Z.ai provider
@@ -634,6 +703,8 @@ function zaiCard(settings) {
       <label class="field">${t("zaiKey")}
         <input type="password" id="zai-key" value="${esc(settings.zaiKey || "")}" placeholder="id.secret">
       </label>
+      ${extraKeysField("zai", settings, "zaiKeys", settings.zaiKey)}
+      ${keyHealthChips("zai", settings)}
       <div class="row">
         <label class="field" style="flex-direction:row;align-items:center;gap:6px">
           <input type="checkbox" id="zai-enabled" ${settings.zaiEnabled ? "checked" : ""} data-action="providerToggleChanged" data-on="change">
@@ -1045,6 +1116,10 @@ function customProviderModal() {
       <label class="field">${esc(t("customProviderKey"))}
         <input id="custom-key" type="password" value="${esc(draft.apiKey)}" autocomplete="new-password" spellcheck="false" data-action="customProviderField" data-field="apiKey" data-on="input">
         <span class="footnote">${esc(t("customProviderKeyHint"))}</span>
+      </label>
+      <label class="field">${esc(t("extraKeys"))}
+        <textarea id="custom-extra-keys" rows="2" placeholder="${esc(t("extraKeysPlaceholder"))}" spellcheck="false" autocomplete="off" data-action="customProviderField" data-field="apiKeysText" data-on="input">${esc(draft.apiKeysText || "")}</textarea>
+        <span class="footnote">${esc(t("extraKeysHint"))}</span>
       </label>
       <label class="field">${esc(t("providerPriority"))}
         <input id="custom-priority" value="${esc(draft.priority ?? "")}" placeholder="0" inputmode="numeric" autocomplete="off" data-action="customProviderField" data-field="priority" data-on="input">

@@ -13,6 +13,8 @@ enum CodexRoutingStrategy: String, CaseIterable, Identifiable {
     case planHighFirst
     case planLowFirst
     case expirySoonFirst
+    case survivalFirst
+    case scored
     case custom
 
     var id: String { rawValue }
@@ -34,6 +36,8 @@ enum CodexRoutingStrategy: String, CaseIterable, Identifiable {
         case .planHighFirst: return L("Top plan first")
         case .planLowFirst: return L("Lower plan first")
         case .expirySoonFirst: return L("Expiring soon first")
+        case .survivalFirst: return L("Longest survival first")
+        case .scored: return L("Scored (weight packs)")
         case .custom: return L("Manual order")
         }
     }
@@ -52,8 +56,50 @@ enum CodexRoutingStrategy: String, CaseIterable, Identifiable {
             return L("Lower-tier subscriptions are used first.")
         case .expirySoonFirst:
             return L("The account whose subscription ends soonest is used first.")
+        case .survivalFirst:
+            return L("Burn rate from quota history: the account that will last longest at its current spend goes first.")
+        case .scored:
+            return L("A weighted sum of factors: headroom, reset proximity, burn rate, plan tiers. Pick the weight set below.")
         case .custom:
             return L("Order is set with the arrows; limits and the backup role still apply.")
+        }
+    }
+}
+
+/// Weight set of the `scored` strategy — mode packs in OmniRoute terms.
+/// Factors without a MelonTools signal (latency, answer quality, task fit)
+/// are deliberately absent instead of guessed.
+enum CodexScoringMode: String, CaseIterable, Identifiable {
+    case shipFast
+    case costSaver
+    case qualityFirst
+    case reliabilityFirst
+    case chaos
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .shipFast: return L("Ship fast")
+        case .costSaver: return L("Cost saver")
+        case .qualityFirst: return L("Quality first")
+        case .reliabilityFirst: return L("Reliability first")
+        case .chaos: return L("Chaos")
+        }
+    }
+
+    var hint: String {
+        switch self {
+        case .shipFast:
+            return L("Keeps the current leader and only steps aside when it is actually running out.")
+        case .costSaver:
+            return L("Burns the windows closest to reset and the cheapest plans first, avoids hot burners.")
+        case .qualityFirst:
+            return L("Higher plans go first — the pack for users who route the premium accounts up front.")
+        case .reliabilityFirst:
+            return L("Maximum headroom and slow burn: the order rarely changes.")
+        case .chaos:
+            return L("A deterministic random order by id — spread the load without micro-managing.")
         }
     }
 }
@@ -237,7 +283,24 @@ enum CodexRoutingPlanner {
         return age >= -5 && age <= maxAge
     }
 
+    /// Degenerate variant without burn data: `survivalFirst` and `scored`
+    /// then fall back to headroom-only ordering.
     static func resolve(accounts: [CodexAccount], strategy: CodexRoutingStrategy, manualOrder: [String]) -> Resolution {
+        resolve(accounts: accounts, strategy: strategy, manualOrder: manualOrder, scoringMode: .shipFast, burnFactors: [:])
+    }
+
+    /// Full variant: `scoringMode` selects the weight set of the `scored`
+    /// strategy, `burnFactors` carries per-account burn rates (see
+    /// `BurnRate.factors`). Callers that already touch the quota history
+    /// should prefer this one, so previews match the real routing order.
+    static func resolve(
+        accounts: [CodexAccount],
+        strategy: CodexRoutingStrategy,
+        manualOrder: [String],
+        scoringMode: CodexScoringMode,
+        burnFactors: [String: BurnRate.Factors]
+    ) -> Resolution {
+        let now = Date().timeIntervalSince1970
         var manualIndex: [String: Int] = [:]
         for (index, id) in manualOrder.enumerated() where manualIndex[id] == nil {
             manualIndex[id] = index
@@ -311,6 +374,14 @@ enum CodexRoutingPlanner {
                 let left = expiryDate(lhs) ?? Date.distantFuture
                 let right = expiryDate(rhs) ?? Date.distantFuture
                 if left != right { return left < right }
+            case .survivalFirst:
+                let left = survivalHours(lhs, burnFactors[lhs.id])
+                let right = survivalHours(rhs, burnFactors[rhs.id])
+                if left != right { return left > right }
+            case .scored:
+                let left = packedScore(lhs, mode: scoringMode, burn: burnFactors[lhs.id], now: now)
+                let right = packedScore(rhs, mode: scoringMode, burn: burnFactors[rhs.id], now: now)
+                if left != right { return left > right }
             }
 
             let left = manualIndex[lhs.id] ?? Int.max
@@ -370,5 +441,118 @@ enum CodexRoutingPlanner {
         case "": return 0
         default: return 2
         }
+    }
+
+    // MARK: - Scored strategy and mode packs
+
+    /// Weight of every factor per mode, in fixed order: headroom (min
+    /// hourly/weekly), weekly headroom, 5-hour reset proximity, burn safety
+    /// (slow consumption), cheaper plan first, higher plan first, preferred
+    /// affinity. `chaos` ignores the table and orders by a deterministic
+    /// per-account jitter. Mirrors Windows `routing.rs::pack_weights`.
+    static func packWeights(_ mode: CodexScoringMode) -> [Double] {
+        switch mode {
+        case .shipFast: return [0.6, 0.3, 0.2, 0.3, 0.0, 0.0, 0.8]
+        case .costSaver: return [0.9, 0.5, 0.6, 0.7, 0.8, 0.0, 0.2]
+        case .qualityFirst: return [0.4, 0.3, 0.2, 0.3, 0.0, 0.9, 0.3]
+        case .reliabilityFirst: return [0.7, 0.6, 0.2, 0.8, 0.0, 0.0, 0.4]
+        case .chaos: return [0, 0, 0, 0, 0, 0, 0]
+        }
+    }
+
+    /// Closeness of the next 5-hour reset: the closer it is, the more of the
+    /// window can still be spent before it evaporates. `0.0` when unknown.
+    static func resetProximity(_ account: CodexAccount, now: Double) -> Double {
+        guard let resetAt = account.quota?.hourlyResetAt?.timeIntervalSince1970 else { return 0 }
+        let hoursUntil = (resetAt - now) / 3600
+        guard hoursUntil > 0 else { return 0 }
+        return max(0, 1 - min(hoursUntil / 5, 1))
+    }
+
+    /// Deterministic 0…1 jitter from the account id (FNV-1a, the same table
+    /// Windows hashes with): the chaos pack needs a stable rotation that
+    /// survives re-renders, not a new lottery per pass.
+    static func chaosJitter(_ id: String) -> Double {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in id.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 0x1000_0000_01b3
+        }
+        return Double(hash >> 11) / Double(1 << 53)
+    }
+
+    /// Hours left before the tighter of the two windows runs dry. `nil`
+    /// (idle burn or nothing left) sorts as unbounded survival.
+    static func survivalHours(_ account: CodexAccount, _ factors: BurnRate.Factors?) -> Double {
+        let (hourly, weekly): (Double, Double) = factors.map { ($0.hourlyHeadroom, $0.weeklyHeadroom) }
+            ?? (quotaHeadroom(account), quotaHeadroom(account))
+        let rate = factors.map(BurnRate.dominant) ?? 0
+        let hourlyLeft = BurnRate.hoursToExhaustion(headroom: hourly, burnPerHour: rate)
+        let weeklyLeft = BurnRate.hoursToExhaustion(headroom: weekly, burnPerHour: rate)
+        switch (hourlyLeft, weeklyLeft) {
+        case let (a?, b?): return min(a, b)
+        case let (a?, nil): return a
+        case let (nil, b?): return b
+        case (nil, nil): return Double.infinity
+        }
+    }
+
+    /// The weighted factors of the `scored` strategy, normalized by the
+    /// weight sum so adding a factor to a pack never rescales the others.
+    static func packedScore(
+        _ account: CodexAccount,
+        mode: CodexScoringMode,
+        burn: BurnRate.Factors?,
+        now: Double
+    ) -> Double {
+        if mode == .chaos {
+            return chaosJitter(account.id)
+        }
+        let weights = packWeights(mode)
+        let burnSafety = burn.map { 1 - min(BurnRate.dominant($0) / 10, 1) } ?? 1
+        let headroom = quotaHeadroom(account) / 100
+        let weekly = (account.quota?.weeklyRemainingPercent ?? 100) / 100
+        let values: [Double] = [
+            headroom,
+            weekly,
+            resetProximity(account, now: now),
+            burnSafety,
+            1 - Double(planRank(account.planType)) / 6,
+            Double(planRank(account.planType)) / 6,
+            account.preferredFirst == true ? 1 : 0,
+        ]
+        let total = weights.reduce(0, +)
+        guard total > 0 else { return headroom }
+        return zip(values, weights).map(*).reduce(0, +) / total
+    }
+
+    /// Engine weight under the active strategy: classic strategies keep the
+    /// quota-proportional weight; scored/survival replace it with the packed
+    /// score or survival time, so the weighted-round-robin actually follows
+    /// the pack instead of the raw remaining quota.
+    static func engineWeight(
+        _ account: CodexAccount,
+        strategy: CodexRoutingStrategy,
+        scoringMode: CodexScoringMode,
+        burn: [String: BurnRate.Factors]
+    ) -> Int {
+        switch strategy {
+        case .scored:
+            let score = packedScore(account, mode: scoringMode, burn: burn[account.id], now: Date().timeIntervalSince1970)
+            return max(1, Int((score * 10).rounded()))
+        case .survivalFirst:
+            let hours = survivalHours(account, burn[account.id])
+            guard hours.isFinite else { return 10 }
+            return max(1, Int((min(hours, 24) / 24 * 10).rounded()))
+        default:
+            return CodexGatewayService.quotaWeight(account)
+        }
+    }
+
+    /// Remaining share of the tighter window, in points (0…100).
+    private static func quotaHeadroom(_ account: CodexAccount) -> Double {
+        let hourly = account.quota?.hourlyRemainingPercent ?? 100
+        let weekly = account.quota?.weeklyRemainingPercent ?? 100
+        return min(hourly, weekly)
     }
 }
